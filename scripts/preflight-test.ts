@@ -91,6 +91,47 @@ fs.writeFileSync(badMd, "# stuff\n\nno discipline here\n");
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+// --- a leftover DONE at the root blocks launch ------------------------------
+{
+  process.env.MULTICLAUDE_CLAUDE_MD = goodMd;
+  const dir = seedRepo();
+  fs.writeFileSync(path.join(dir, "DONE"), "handoff\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-m", "done"]);
+  const r = await runPreflight(dir);
+  check("DONE present: done-absent fails", level(r, "done-absent") === "fail");
+  check("DONE present: canLaunch false", r.canLaunch === false);
+}
+
+// --- no DONE → the check passes ---------------------------------------------
+{
+  process.env.MULTICLAUDE_CLAUDE_MD = goodMd;
+  const dir = seedRepo();
+  const r = await runPreflight(dir);
+  check("no DONE: done-absent ok", level(r, "done-absent") === "ok");
+}
+
+// --- a dirty tree of run files is reported as armable ------------------------
+{
+  process.env.MULTICLAUDE_CLAUDE_MD = goodMd;
+  const dir = seedRepo();
+  fs.writeFileSync(path.join(dir, "PLAN.md"), "1. edited\n");
+  const r = await runPreflight(dir);
+  check("armable: clean-tree still fails", level(r, "clean-tree") === "fail");
+  check("armable: flagged armable", r.armable === true);
+  check("armable: names the file", r.armableFiles.includes("PLAN.md"), JSON.stringify(r.armableFiles));
+}
+
+// --- a dirty tree with a stray file is NOT armable ---------------------------
+{
+  process.env.MULTICLAUDE_CLAUDE_MD = goodMd;
+  const dir = seedRepo();
+  fs.writeFileSync(path.join(dir, "stray.ts"), "export const x = 1;\n");
+  const r = await runPreflight(dir);
+  check("stray: not armable", r.armable === false);
+  check("stray: named in detail", (r.checks.find((c) => c.id === "clean-tree")?.detail ?? "").includes("stray.ts"));
+}
+
 try {
   fs.rmSync(goodMd, { force: true });
   fs.rmSync(badMd, { force: true });

@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { scanPlanForPaths, type PathScanRow } from "./pathScan.js";
 import { claudeMdPath, DISCIPLINE_HEADING } from "./discipline.js";
+import { classifyTree, type TreeClassification } from "./arming.js";
 
 const execFileA = promisify(execFile);
 
@@ -29,6 +30,10 @@ export interface PreflightResult {
   disciplineOfferAppend: boolean;
   /** PLAN.md path-scan table (R6.5) — one row per referenced filesystem path. */
   pathScan: PathScanRow[];
+  /** The dirty tree contains only run-handoff files — the dialog may offer to commit them. */
+  armable: boolean;
+  /** Exact paths arming would commit. Empty unless `armable`. */
+  armableFiles: string[];
   /** No ❌ remaining — Launch may be enabled (⚠️ still require explicit accept in the UI). */
   canLaunch: boolean;
 }
@@ -38,6 +43,7 @@ export async function runPreflight(projectDir: string, addDirs: string[] = []): 
   let seedable = false;
   let disciplineOfferAppend = false;
   let pathScan: PathScanRow[] = [];
+  let classification: TreeClassification | null = null;
 
   // 1. project directory is a git repo
   let isRepo = false;
@@ -54,16 +60,21 @@ export async function runPreflight(projectDir: string, addDirs: string[] = []): 
     detail: isRepo ? projectDir : `Not a git repository: ${projectDir}`,
   });
 
-  // 2. working tree clean
+  // 2. working tree clean — and if not, is the dirt only run-handoff files?
   if (isRepo) {
     try {
-      const { stdout } = await execFileA("git", ["-C", projectDir, "status", "--porcelain"], { timeout: 5000, windowsHide: true });
-      const clean = stdout.trim() === "";
+      classification = classifyTree(projectDir);
+      const shown = classification.blockers.slice(0, 10).join(", ");
+      const more = classification.blockers.length > 10 ? `, +${classification.blockers.length - 10} more` : "";
       checks.push({
         id: "clean-tree",
         label: "Working tree is clean",
-        level: clean ? "ok" : "fail",
-        detail: clean ? "no uncommitted changes" : "uncommitted changes present — commit or stash before launching",
+        level: classification.dirty ? "fail" : "ok",
+        detail: !classification.dirty
+          ? "no uncommitted changes"
+          : classification.armable
+            ? `uncommitted run files (${classification.armablePaths.join(", ")}) — multiclaude can commit these for you`
+            : `uncommitted changes present — commit or stash before launching: ${shown}${more}`,
       });
     } catch {
       checks.push({ id: "clean-tree", label: "Working tree is clean", level: "fail", detail: "couldn't read git status" });
@@ -71,6 +82,17 @@ export async function runPreflight(projectDir: string, addDirs: string[] = []): 
   } else {
     checks.push({ id: "clean-tree", label: "Working tree is clean", level: "fail", detail: "not a git repo" });
   }
+
+  // 2b. no leftover DONE — a run that sees one stops on turn one (run discipline).
+  const doneExists = fs.existsSync(path.join(projectDir, "DONE"));
+  checks.push({
+    id: "done-absent",
+    label: "No leftover DONE at repo root",
+    level: doneExists ? "fail" : "ok",
+    detail: doneExists
+      ? "DONE present — the previous run hasn't been archived; a new run would read it and stop on turn one"
+      : "none",
+  });
 
   // 3. PLAN.md exists
   const planExists = fs.existsSync(path.join(projectDir, "PLAN.md"));
@@ -133,5 +155,13 @@ export async function runPreflight(projectDir: string, addDirs: string[] = []): 
     checks.push({ id: "claude-cli", label: "claude CLI available", level: "fail", detail: "`claude` isn't on PATH" });
   }
 
-  return { checks, seedable, disciplineOfferAppend, pathScan, canLaunch: checks.every((c) => c.level !== "fail") };
+  return {
+    checks,
+    seedable,
+    disciplineOfferAppend,
+    pathScan,
+    armable: classification?.armable ?? false,
+    armableFiles: classification?.armablePaths ?? [],
+    canLaunch: checks.every((c) => c.level !== "fail"),
+  };
 }

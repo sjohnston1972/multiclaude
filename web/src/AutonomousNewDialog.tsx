@@ -27,6 +27,8 @@ interface Preflight {
   seedable: boolean;
   disciplineOfferAppend: boolean;
   pathScan: PathRow[];
+  armable: boolean;
+  armableFiles: string[];
   canLaunch: boolean;
 }
 
@@ -184,6 +186,32 @@ export default function AutonomousNewDialog({
         body: JSON.stringify({ projectDir: projectDir.trim() }),
       });
       await refreshPreflight();
+    } finally {
+      setActing(null);
+    }
+  };
+  // Commit the run-handoff files so clean-tree goes green. The response carries a
+  // fresh pre-flight, so swap it straight in rather than re-fetching.
+  const armRunFiles = async () => {
+    if (!projectDir.trim()) return;
+    setActing("arm");
+    setError(null);
+    try {
+      const addDirs = addDirsText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+      const res = await fetch("/api/autonomous/arm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectDir: projectDir.trim(), addDirs }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? "Couldn't commit the run files.");
+        return;
+      }
+      if (data.pushError) setError(`Committed, but the push failed: ${data.pushError}`);
+      if (data.preflight) setPf(data.preflight);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setActing(null);
     }
@@ -447,6 +475,16 @@ export default function AutonomousNewDialog({
                         className="rounded bg-amber-700 px-2 py-0.5 text-white hover:bg-amber-600 disabled:opacity-50"
                       >
                         {acting === "discipline" ? "Appending…" : "Append discipline block"}
+                      </button>
+                    )}
+                    {c.id === "clean-tree" && c.level === "fail" && pf.armable && (
+                      <button
+                        onClick={() => void armRunFiles()}
+                        disabled={acting !== null}
+                        title={`Commit ${pf.armableFiles.join(", ")} and push, so pre-flight goes green. Only ever commits run files — never your source changes.`}
+                        className="rounded bg-blue-600 px-2 py-0.5 text-white hover:bg-blue-500 disabled:opacity-50"
+                      >
+                        {acting === "arm" ? "Committing…" : "Commit run files"}
                       </button>
                     )}
                     {c.id === "plan" && c.level === "fail" && (
