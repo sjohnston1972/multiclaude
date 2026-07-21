@@ -75,3 +75,52 @@ export function classifyTree(projectDir: string): TreeClassification {
     blockers,
   };
 }
+
+export const ARM_COMMIT_MESSAGE = "chore: arm autonomous run (PLAN.md + run archive)";
+
+/** Thrown when the tree contains changes outside the allowlist. Carries them for the UI. */
+export class ArmRefused extends Error {
+  constructor(public blockers: string[]) {
+    super(`Not a run-handoff tree: ${blockers.join(", ")}`);
+    this.name = "ArmRefused";
+  }
+}
+
+export interface ArmResult {
+  committed: string[];
+  pushed: boolean;
+  /** Set when the commit succeeded but the push did not. Never fatal. */
+  pushError?: string;
+}
+
+/** git's stderr is where the useful message lives; fall back to the JS message. */
+function gitStderr(err: unknown): string {
+  const e = err as { stderr?: Buffer | string; message?: string };
+  const s = e.stderr ? e.stderr.toString().trim() : "";
+  return s || e.message || "unknown git error";
+}
+
+/**
+ * Commit the run-handoff files and push. Throws `ArmRefused` if anything outside
+ * the allowlist is dirty; a clean tree is a benign no-op (the tree can go clean
+ * between the pre-flight check and the click).
+ *
+ * The push is deliberately a bare `git push` — no `-u`, no remote named — so a
+ * branch with no upstream fails cleanly and is reported rather than having an
+ * upstream chosen for it. A failed push never fails the arming.
+ */
+export function armRun(projectDir: string): ArmResult {
+  const c = classifyTree(projectDir);
+  if (!c.dirty) return { committed: [], pushed: false };
+  if (!c.armable) throw new ArmRefused(c.blockers);
+
+  git(projectDir, ["add", "--", ...c.armablePaths]);
+  git(projectDir, ["commit", "-m", ARM_COMMIT_MESSAGE]);
+
+  try {
+    git(projectDir, ["push"]);
+    return { committed: c.armablePaths, pushed: true };
+  } catch (err) {
+    return { committed: c.armablePaths, pushed: false, pushError: gitStderr(err) };
+  }
+}
