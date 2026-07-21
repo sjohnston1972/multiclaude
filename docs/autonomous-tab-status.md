@@ -109,3 +109,45 @@ current step; the pre-flight panel disables Launch on ❌ and requires accepting
 
 Multi-repo orchestration in one tab, parallel-tab coordination, automatic PLAN.md generation,
 notifications, mid-turn budget enforcement, non-git projects.
+
+## Arming a run
+
+Between two runs on the same repo the tree is usually dirty: the finished run's
+`DONE` is being moved into `docs/runs/<date>-<name>/`, and the next run's
+`PLAN.md` has been written but not committed. Pre-flight's `clean-tree` check is
+a hard fail, so Launch stays disabled until someone commits.
+
+The launch dialog now offers to do it. When every dirty path is one of
+
+    PLAN.md   PROGRESS.md   DONE   docs/runs/**
+
+the `clean-tree` line gains a **Commit run files** button. It stages those paths
+by name (never `git add -A`), commits them as
+`chore: arm autonomous run (PLAN.md + run archive)`, pushes, and re-runs
+pre-flight in place.
+
+If anything else is dirty the button does not appear and the check names the
+files in the way. A source edit you forgot about can never be swept into a run's
+baseline. Both sides of a rename must qualify, so a rename *out of* `src/` and
+into `docs/runs/` is refused.
+
+The push is best-effort: a failure (no remote, no upstream, auth, rejected) is
+reported as a warning and Launch stays enabled, matching the run discipline's
+rule that a failed push is noted and worked around rather than treated as a
+blocker. It is a bare `git push` — no upstream is chosen for a branch that lacks
+one.
+
+Arming happens *before* the rollback tag is taken, so the armed commit is part
+of the run's baseline: `git reset --hard <tag>` rolls back the run's work but
+keeps the plan that directed it.
+
+### The `done-absent` check
+
+A `DONE` at the repo root means the previous run finished. Under the run
+discipline a fresh turn that sees one stops immediately, so launching against it
+burns a turn to no effect. Pre-flight therefore fails outright on a leftover
+`DONE`.
+
+Arming does not resolve this by itself — it commits a `DONE` *move* that is
+already staged, which is the common case, but it never performs the archive.
+Archiving remains the ending run's job.
