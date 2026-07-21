@@ -5,6 +5,7 @@ import path from "node:path";
 import { createTab, getTab, listTabs, relaunchTab, pauseTab, resumeTab, killTab, rollbackTab, type CreateTabInput } from "./registry.js";
 import { hasBlockers } from "./loop.js";
 import { runPreflight } from "./preflight.js";
+import { armRun, ArmRefused } from "./arming.js";
 import { prepareLaunch } from "./launch.js";
 import { scaffoldProject } from "./scaffold.js";
 import { appendDiscipline } from "./discipline.js";
@@ -99,6 +100,38 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
       return { error: "A project directory is required." };
     }
     return runPreflight(projectDir, Array.isArray(body.addDirs) ? body.addDirs : []);
+  });
+
+  // Arm a run (2026-07-20 design): commit the handoff artifacts so clean-tree goes
+  // green, push best-effort, and hand back a fresh pre-flight for the dialog.
+  app.post("/api/autonomous/arm", async (req, reply) => {
+    const body = (req.body ?? {}) as { projectDir?: string; addDirs?: string[] };
+    const projectDir = (body.projectDir ?? "").trim();
+    if (!projectDir) {
+      reply.code(400);
+      return { error: "A project directory is required." };
+    }
+    try {
+      if (!fs.statSync(projectDir).isDirectory()) throw new Error("not a directory");
+    } catch {
+      reply.code(400);
+      return { error: `Project directory doesn't exist: ${projectDir}` };
+    }
+
+    let result;
+    try {
+      result = armRun(projectDir);
+    } catch (err) {
+      if (err instanceof ArmRefused) {
+        reply.code(409);
+        return { error: `Won't commit — these aren't run files: ${err.blockers.join(", ")}` };
+      }
+      reply.code(500);
+      return { error: `Couldn't commit the run files: ${(err as Error).message}` };
+    }
+
+    const addDirs = Array.isArray(body.addDirs) ? body.addDirs : [];
+    return { ...result, preflight: await runPreflight(projectDir, addDirs) };
   });
 
   // Full launch (R7): pre-flight gate → rollback tag + state dir + gitignore + UUID
