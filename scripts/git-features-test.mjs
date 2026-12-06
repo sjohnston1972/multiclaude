@@ -3,7 +3,7 @@
 // the user's to run.
 import fs from "node:fs";
 import path from "node:path";
-const BASE = "http://127.0.0.1:3001";
+const BASE = `http://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}`;
 let failures = 0;
 const check = (n, c, e = "") => { console.log(`${c ? "PASS" : "FAIL"}: ${n}${c ? "" : " " + e}`); if (!c) failures++; };
 const post = (u, b) => fetch(BASE + u, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });

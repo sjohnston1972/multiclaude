@@ -1,6 +1,6 @@
 // Tests the new endpoints: broadcast, reveal validation, bell field, initial-command timing.
 import WebSocket from "ws";
-const BASE = "http://127.0.0.1:3001";
+const BASE = `http://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}`;
 let failures = 0;
 const check = (name, cond, extra = "") => {
   console.log(`${cond ? "PASS" : "FAIL"}: ${name}${cond ? "" : " " + extra}`);
@@ -19,7 +19,7 @@ const s2 = await (await post("/api/sessions", {})).json();
 await new Promise((r) => setTimeout(r, 700));
 
 function attach(id) {
-  const ws = new WebSocket(`ws://127.0.0.1:3001/ws?session=${id}`);
+  const ws = new WebSocket(`ws://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}/ws?session=${id}`);
   const box = { out: "" };
   ws.on("message", (m) => {
     const j = JSON.parse(m);

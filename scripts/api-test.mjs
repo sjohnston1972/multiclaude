@@ -1,5 +1,5 @@
 // Exercises the REST API: session create/list/ensure/kill and state roundtrip.
-const BASE = "http://127.0.0.1:3001";
+const BASE = `http://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}`;
 let failures = 0;
 
 function check(name, cond, extra = "") {

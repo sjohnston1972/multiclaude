@@ -1,6 +1,6 @@
 // Tests the image upload endpoint: PNG accepted and saved, junk rejected.
 import fs from "node:fs";
-const BASE = "http://127.0.0.1:3001";
+const BASE = `http://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}`;
 let failures = 0;
 const check = (name, cond, extra = "") => {
   console.log(`${cond ? "PASS" : "FAIL"}: ${name}${cond ? "" : " " + extra}`);

@@ -2,7 +2,7 @@
 // behaviour (respawn with same ids, command re-run, ask-first) is verified by
 // actually restarting the server — see the workspace-restore notes in README —
 // since `restorable` is only loaded from disk at server startup.
-const BASE = "http://127.0.0.1:3001";
+const BASE = `http://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}`;
 let failures = 0;
 const check = (n, c, e = "") => { console.log(`${c ? "PASS" : "FAIL"}: ${n}${c ? "" : " " + e}`); if (!c) failures++; };
 

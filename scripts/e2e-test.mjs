@@ -5,7 +5,7 @@ import WebSocket from "ws";
 
 function connect(label) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket("ws://127.0.0.1:3001/ws?session=default");
+    const ws = new WebSocket(`ws://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}/ws?session=default`);
     let output = "";
     ws.on("open", () => ws.send(JSON.stringify({ type: "resize", cols: 100, rows: 30 })));
     ws.on("message", (raw) => {
