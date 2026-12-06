@@ -2,6 +2,7 @@
 // Does NOT create a real GitHub repo (outward-facing) — publish happy path is
 // the user's to run.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 const BASE = `http://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}`;
 let failures = 0;
@@ -50,6 +51,38 @@ const badName = await post("/api/github/publish", { path: parent, name: "bad nam
 check("publish rejects bad name", badName.status === 400);
 const badPath = await post("/api/github/publish", { path: "C:\\no-such-zzz", name: "ok", visibility: "private" });
 check("publish rejects bad path", badPath.status === 400);
+
+// --- publish secret guard + default .gitignore (never calls GitHub)
+{
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), "mc-pub-sec1-"));
+  fs.writeFileSync(path.join(dir1, ".env"), "SECRET=1\n");
+  fs.writeFileSync(path.join(dir1, "server.pem"), "-----BEGIN KEY-----\n");
+  fs.writeFileSync(path.join(dir1, "credentials.json"), '{"key":"abc"}\n');
+  fs.writeFileSync(path.join(dir1, "cert.pfx"), "binary");
+
+  const r1 = await post("/api/github/publish", { path: dir1, name: "secret-test-1", visibility: "private" });
+  const b1 = await r1.json();
+  check("publish refuses secret files with 400", r1.status === 400, `${r1.status} ${JSON.stringify(b1)}`);
+  const gi = fs.existsSync(path.join(dir1, ".gitignore")) ? fs.readFileSync(path.join(dir1, ".gitignore"), "utf8") : "";
+  check("publish writes sensible .gitignore when missing", gi.includes(".env") && gi.includes("node_modules/") && gi.includes("*.pem") && gi.includes("id_rsa*"), gi);
+  check("publish lists unignored secret files in error", typeof b1.error === "string" && b1.error.includes("credentials.json") && b1.error.includes("cert.pfx"), JSON.stringify(b1));
+  check("auto-gitignored .env and .pem are excluded from commit", typeof b1.error === "string" && !b1.error.includes(".env") && !b1.error.includes("server.pem"), JSON.stringify(b1));
+  fs.rmSync(dir1, { recursive: true, force: true });
+}
+{
+  // Existing .gitignore that does NOT ignore .env / id_rsa / private.key
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "mc-pub-sec2-"));
+  fs.writeFileSync(path.join(dir2, ".gitignore"), "tmp/\n");
+  fs.writeFileSync(path.join(dir2, ".env"), "TOKEN=xyz\n");
+  fs.writeFileSync(path.join(dir2, "id_rsa"), "PRIVATE\n");
+  fs.writeFileSync(path.join(dir2, "private.key"), "KEY\n");
+
+  const r2 = await post("/api/github/publish", { path: dir2, name: "secret-test-2", visibility: "private" });
+  const b2 = await r2.json();
+  check("publish refuses .env/id_rsa/key when existing .gitignore misses them", r2.status === 400 && b2.error?.includes(".env") && b2.error?.includes("id_rsa") && b2.error?.includes("private.key"), JSON.stringify(b2));
+  check("existing .gitignore is not overwritten", fs.readFileSync(path.join(dir2, ".gitignore"), "utf8") === "tmp/\n");
+  fs.rmSync(dir2, { recursive: true, force: true });
+}
 
 console.log(failures === 0 ? "ALL PASS" : `${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

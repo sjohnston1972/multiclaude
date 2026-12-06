@@ -18,6 +18,26 @@ const execFileAsync = promisify(execFile);
 export const workspaceRoot =
   process.env.MULTICLAUDE_WORKSPACES ?? path.join(os.homedir(), "multiclaude-workspaces");
 
+const DEFAULT_GITIGNORE =
+  [".env", ".env.*", "node_modules/", "dist/", "*.log", "*.pem", "*.key", "id_rsa*"].join("\n") + "\n";
+
+const SECRET_FILE_PATTERNS: RegExp[] = [
+  /^\.env/i,
+  /\.pem$/i,
+  /\.key$/i,
+  /^id_rsa/i,
+  /^credentials.*\.json$/i,
+  /\.pfx$/i,
+];
+
+/** Return any repo-relative paths whose filename matches a common secret/credential pattern. */
+export function findSecretFiles(relPaths: string[]): string[] {
+  return relPaths.filter((p) => {
+    const base = path.posix.basename(p.replace(/\\/g, "/"));
+    return SECRET_FILE_PATTERNS.some((re) => re.test(base));
+  });
+}
+
 /** Folder paths must be plain absolute drive paths — no UNC, no traversal tricks. */
 function validateDirPath(input: string): string | null {
   const resolved = path.resolve(input);
@@ -222,10 +242,37 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
         hasCommit = false;
       }
       if (!hasCommit) {
+        const giPath = path.join(dir, ".gitignore");
+        if (!fs.existsSync(giPath)) fs.writeFileSync(giPath, DEFAULT_GITIGNORE);
         const readme = path.join(dir, "README.md");
         if (!fs.existsSync(readme)) fs.writeFileSync(readme, `# ${name}\n`);
+
+        const { stdout: candidateOut } = await run("git", [
+          "ls-files",
+          "-z",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+        ]);
+        const secrets = findSecretFiles(candidateOut.split("\0").filter(Boolean));
+        if (secrets.length > 0) {
+          reply.code(400);
+          return {
+            error: `Refusing to publish — these files look like secrets and would be committed: ${secrets.join(", ")}. Remove them or add them to .gitignore first.`,
+          };
+        }
+
         await run("git", ["add", "-A"]);
         await run("git", ["commit", "-m", "Initial commit"]);
+      } else {
+        const { stdout: trackedOut } = await run("git", ["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+        const secrets = findSecretFiles(trackedOut.split("\0").filter(Boolean));
+        if (secrets.length > 0) {
+          reply.code(400);
+          return {
+            error: `Refusing to publish — these tracked files look like secrets and would be pushed: ${secrets.join(", ")}. Remove them from git history first.`,
+          };
+        }
       }
       // 3. Create the GitHub repo from this folder and push.
       const { stdout } = await run(
