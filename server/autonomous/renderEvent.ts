@@ -75,8 +75,8 @@ export function renderEvent(ev: ParsedEvent): RenderedLine[] {
       if (c.is_error) {
         out.push({ icon: "❌", summary: firstLine(text) || "error" });
       } else {
-        const sha = text.match(/\b[0-9a-f]{7,40}\b/);
-        out.push(sha ? { icon: "✅", summary: `Committed ${sha[0].slice(0, 7)}` } : { icon: "✅", summary: firstLine(text) || "done" });
+        const sha = text.match(/^\s*\[[^\]]+\s+([0-9a-f]{7,40})\]/m);
+        out.push(sha ? { icon: "✅", summary: `Committed ${sha[1].slice(0, 7)}` } : { icon: "✅", summary: firstLine(text) || "done" });
       }
     }
     return out;

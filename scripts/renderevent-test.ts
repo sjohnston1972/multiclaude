@@ -35,9 +35,25 @@ check("🖥️ Bash → Running: npm install", bash?.icon === "🖥️" && bash.
 const commit = one('{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git commit -m \\"feat: step 1 — add hello\\""}}]}}');
 check("📝 git commit → Committing: <msg>", commit?.icon === "📝" && commit.summary === "Committing: feat: step 1 — add hello", JSON.stringify(commit));
 
-// ✅ ok (tool_result success carrying a sha)
+// ✅ ok (tool_result success carrying a real git commit summary)
 const ok = one('{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"[main abc1234] feat: step 1"}]}}');
 check("✅ tool_result → Committed <sha>", ok?.icon === "✅" && ok.summary === "Committed abc1234", JSON.stringify(ok));
+
+const rootCommit = one('{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"[main (root-commit) deadbeef12] initial commit"}]}}');
+check("✅ root-commit → Committed <7-char sha>", rootCommit?.icon === "✅" && rootCommit.summary === "Committed deadbee", JSON.stringify(rootCommit));
+
+const detached = one('{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"[detached HEAD 1234567] hotfix"}]}}');
+check("✅ detached HEAD commit → Committed <sha>", detached?.icon === "✅" && detached.summary === "Committed 1234567", JSON.stringify(detached));
+
+// B6: non-commit tool results containing 7+ hex chars must NOT be mislabelled as commits
+const plainDigits = one('{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"1000000 bytes written"}]}}');
+check("✅ 7-digit number is not labelled Committed", plainDigits?.icon === "✅" && plainDigits.summary === "1000000 bytes written", JSON.stringify(plainDigits));
+
+const uuidOut = one('{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"id: a1b2c3d4-e5f6-7890-abcd-ef1234567890"}]}}');
+check("✅ UUID in tool output is not labelled Committed", uuidOut?.icon === "✅" && !uuidOut.summary.startsWith("Committed"), JSON.stringify(uuidOut));
+
+const cssColor = one('{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"background: #deadbeef;"}]}}');
+check("✅ hex color is not labelled Committed", cssColor?.icon === "✅" && !cssColor.summary.startsWith("Committed"), JSON.stringify(cssColor));
 
 // multiple content parts in one assistant message → multiple lines
 const multi = render('{"type":"assistant","message":{"content":[{"type":"text","text":"thinking"},{"type":"tool_use","name":"Read","input":{"file_path":"a.ts"}}]}}');
