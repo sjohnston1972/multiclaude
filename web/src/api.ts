@@ -11,6 +11,7 @@ export interface SessionInfo {
   lastOutputAt: number;
   lastBellAt: number;
   attached: boolean;
+  warning?: string;
 }
 
 export interface AppSettings {
@@ -26,12 +27,13 @@ export interface AppState {
 
 export async function api<T>(
   url: string,
-  opts: { method?: string; body?: unknown } = {}
+  opts: { method?: string; body?: unknown; keepalive?: boolean } = {}
 ): Promise<T> {
   let res: Response;
   try {
     res = await fetch(url, {
       method: opts.method ?? "GET",
+      keepalive: opts.keepalive,
       // The API is always live server state (folder listings, sessions, …) —
       // never serve it from the browser cache, or you'd see stale folders.
       cache: "no-store",

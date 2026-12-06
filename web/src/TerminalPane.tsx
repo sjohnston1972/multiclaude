@@ -5,6 +5,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { SearchAddon } from "@xterm/addon-search";
 import type { TabNode } from "flexlayout-react";
+import { copyToClipboard } from "./clipboard";
 
 type ConnState = "connecting" | "connected" | "disconnected" | "exited";
 
@@ -13,17 +14,15 @@ type ConnState = "connecting" | "connected" | "disconnected" | "exited";
  * The WebSocket is like a console session: if it drops (browser refresh,
  * server restart), we reconnect and the server replays recent output.
  * Before connecting we POST /ensure so a session that died with the server
- * is respawned in the same working directory this tab remembers.
+ * is restored from its saved session specification.
  */
 export default function TerminalPane({
   sessionId,
-  cwd,
   node,
   fontSize = 14,
   scrollback = 10000,
 }: {
   sessionId: string;
-  cwd?: string;
   node?: TabNode;
   fontSize?: number;
   scrollback?: number;
@@ -32,6 +31,7 @@ export default function TerminalPane({
   const [state, setState] = useState<ConnState>("connecting");
   const [statusMsg, setStatusMsg] = useState("Connecting…");
   const [notice, setNotice] = useState<string | null>(null);
+  const [savedImagePath, setSavedImagePath] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const termRef = useRef<Terminal | null>(null);
@@ -74,7 +74,6 @@ export default function TerminalPane({
     term.loadAddon(new Unicode11Addon());
     term.unicode.activeVersion = "11";
     term.open(container);
-    fit.fit();
 
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,8 +89,15 @@ export default function TerminalPane({
       reconnectTimer = setTimeout(connect, delay + Math.random() * 300);
     };
 
-    const sendResize = () => {
-      if (ws?.readyState === WebSocket.OPEN) {
+    const fitAndResize = (force = false) => {
+      if (disposed || node?.isVisible() === false || !container.clientWidth || !container.clientHeight) return;
+      const dims = fit.proposeDimensions();
+      if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return;
+      const changed = dims.cols !== term.cols || dims.rows !== term.rows;
+      if (changed) fit.fit();
+      const doc = container.ownerDocument;
+      if ((changed || force) && doc.hasFocus() && doc.visibilityState === "visible" &&
+          ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
       }
     };
@@ -100,15 +106,22 @@ export default function TerminalPane({
       if (disposed || sessionExited) return;
 
       // Make sure the session exists server-side (respawns it after a server
-      // restart, in the folder this tab remembers).
+      // restart, using the saved folder and startup command).
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/ensure`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ cwd }),
+          body: "{}",
         });
         if (!res.ok) {
           const j = (await res.json().catch(() => ({}))) as { error?: string };
+          if (res.status === 404) {
+            if (disposed) return;
+            sessionExited = true;
+            setState("exited");
+            setStatusMsg(j.error ?? "This session has ended.");
+            return;
+          }
           throw new Error(j.error ?? "server error");
         }
       } catch (err) {
@@ -134,7 +147,7 @@ export default function TerminalPane({
         setStatusMsg("");
         // Tell the shell its real window size straight away — terminal apps
         // (Claude Code especially) render badly without this.
-        sendResize();
+        fitAndResize(true);
       };
 
       ws.onmessage = (ev) => {
@@ -144,12 +157,16 @@ export default function TerminalPane({
         } catch {
           return;
         }
-        if (msg.type === "output" && msg.data) {
+        if (msg.type === "replay") {
+          // Queue a reset with the replay so it follows any writes still pending
+          // from the previous connection. CAN cancels a partial escape sequence.
+          term.write("\x18\x1bc" + (msg.data ?? ""));
+        } else if (msg.type === "output" && msg.data) {
           term.write(msg.data);
         } else if (msg.type === "exit") {
           sessionExited = true;
           setState("exited");
-          setStatusMsg("The shell exited — close this tab, or refresh to restart it.");
+          setStatusMsg("The shell exited. Close this tab or open a new session.");
         } else if (msg.type === "error" && msg.message) {
           setStatusMsg(msg.message);
         }
@@ -172,42 +189,9 @@ export default function TerminalPane({
       }
     });
 
-    // Copy to the clipboard in a way that works everywhere this app runs.
-    // The modern async clipboard API (navigator.clipboard) only exists in a
-    // "secure context" — https, or http://localhost. Over the LAN (http://<ip>)
-    // it is simply undefined, so we fall back to the old execCommand route,
-    // which still works over plain http. Returns false only if both routes fail.
-    const execCommandCopy = (text: string): boolean => {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      // Off-screen and non-scrolling so selecting it doesn't jump the page.
-      ta.style.position = "fixed";
-      ta.style.top = "0";
-      ta.style.left = "0";
-      ta.style.opacity = "0";
-      ta.setAttribute("readonly", "");
-      document.body.appendChild(ta);
-      ta.select();
-      let ok = false;
-      try {
-        ok = document.execCommand("copy");
-      } catch {
-        ok = false;
-      }
-      document.body.removeChild(ta);
-      term.focus(); // execCommand stole focus into the textarea; hand it back
-      return ok;
-    };
-
-    const copyText = (text: string) => {
-      if (!text) return;
-      const fallback = () => {
-        if (!execCommandCopy(text)) showNotice("Couldn't copy to the clipboard");
-      };
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(text).catch(fallback);
-      } else {
-        fallback();
+    const copyText = async (text: string) => {
+      if (text && !(await copyToClipboard(text, container.ownerDocument))) {
+        showNotice("Couldn't copy to the clipboard");
       }
     };
 
@@ -244,6 +228,9 @@ export default function TerminalPane({
     // Image paste & drop: upload to the server, then type the quoted file
     // path into the shell so Claude Code can read the image itself.
     const uploadImage = async (blob: Blob) => {
+      const uploadSocket = ws;
+      const wasConnected = uploadSocket?.readyState === WebSocket.OPEN;
+      setSavedImagePath(null);
       showNotice("Uploading image…");
       try {
         const res = await fetch("/api/images", {
@@ -253,10 +240,14 @@ export default function TerminalPane({
         });
         const j = (await res.json().catch(() => ({}))) as { path?: string; error?: string };
         if (!res.ok || !j.path) throw new Error(j.error ?? "upload failed");
-        if (ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "input", data: `"${j.path}" ` }));
+        if (disposed) return;
+        if (wasConnected && uploadSocket === ws && uploadSocket.readyState === WebSocket.OPEN) {
+          uploadSocket.send(JSON.stringify({ type: "input", data: `"${j.path}" ` }));
+          showNotice("Image saved — path typed into the terminal");
+        } else {
+          setNotice(null);
+          setSavedImagePath(j.path);
         }
-        showNotice("Image saved — path typed into the terminal");
       } catch (err) {
         showNotice(`Couldn't upload the image: ${(err as Error).message}`);
       }
@@ -317,14 +308,7 @@ export default function TerminalPane({
     let fitQueued = false;
     const fitIfChanged = () => {
       fitQueued = false;
-      if (disposed) return;
-      // Skip while hidden (flexlayout keeps hidden tabs mounted at zero size).
-      if (container.clientWidth === 0 || container.clientHeight === 0) return;
-      const dims = fit.proposeDimensions();
-      if (dims && (dims.cols !== term.cols || dims.rows !== term.rows)) {
-        fit.fit();
-        sendResize();
-      }
+      fitAndResize();
     };
     fitRef.current = fitIfChanged;
     const resizeObserver = new ResizeObserver(() => {
@@ -334,13 +318,18 @@ export default function TerminalPane({
       }
     });
     resizeObserver.observe(container);
+    const doc = container.ownerDocument;
+    const resizeOnFocus = () => fitAndResize(true);
+    doc.defaultView?.addEventListener("focus", resizeOnFocus);
+    doc.addEventListener("visibilitychange", resizeOnFocus);
 
     // When this tab becomes visible again (tab switch, layout change), refit
     // and grab keyboard focus.
     node?.setEventListener("visibility", (p: { visible: boolean }) => {
       if (p.visible) {
         requestAnimationFrame(() => {
-          fitIfChanged();
+          if (disposed) return;
+          fitAndResize(true);
           term.focus();
         });
       }
@@ -360,6 +349,8 @@ export default function TerminalPane({
       container.removeEventListener("drop", onDrop);
       container.removeEventListener("contextmenu", onContextMenu);
       resizeObserver.disconnect();
+      doc.defaultView?.removeEventListener("focus", resizeOnFocus);
+      doc.removeEventListener("visibilitychange", resizeOnFocus);
       dataSub.dispose();
       ws?.close();
       term.dispose();
@@ -433,6 +424,15 @@ export default function TerminalPane({
       {state !== "connected" && statusMsg && (
         <div className="absolute left-1/2 top-2 z-10 -translate-x-1/2 rounded bg-neutral-800 px-3 py-1 text-sm text-neutral-200 shadow">
           {statusMsg}
+        </div>
+      )}
+      {savedImagePath && (
+        <div className="absolute bottom-2 left-2 right-2 z-10 flex items-center gap-2 rounded bg-neutral-800 px-3 py-2 text-sm text-neutral-200 shadow">
+          <label htmlFor={`saved-image-${sessionId}`}>Image saved. Copy the path:</label>
+          <input id={`saved-image-${sessionId}`} readOnly value={savedImagePath}
+            className="min-w-0 flex-1 rounded bg-neutral-900 px-2 font-mono"
+            onFocus={(event) => event.currentTarget.select()} />
+          <button onClick={() => setSavedImagePath(null)}>Dismiss</button>
         </div>
       )}
       {notice && (

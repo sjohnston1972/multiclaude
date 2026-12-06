@@ -19,7 +19,10 @@ export const workspaceRoot =
   process.env.MULTICLAUDE_WORKSPACES ?? path.join(os.homedir(), "multiclaude-workspaces");
 
 /** Folder paths must be plain absolute drive paths — no UNC, no traversal tricks. */
-function validateDirPath(input: string): string | null {
+export function validateDirPath(input: unknown, { requireAbsolute = false } = {}): string | null {
+  if (typeof input !== "string" || (requireAbsolute && !/^[A-Za-z]:[\\/]/.test(input))) {
+    return null;
+  }
   const resolved = path.resolve(input);
   if (!/^[A-Za-z]:[\\/]/.test(resolved)) return null; // must be C:\... style
   if (resolved.startsWith("\\\\")) return null; // no UNC shares

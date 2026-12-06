@@ -4,6 +4,7 @@ export interface RestorableSpec {
   id: string;
   cwd: string;
   title: string;
+  reason?: string;
 }
 
 /**
@@ -15,17 +16,22 @@ export interface RestorableSpec {
  */
 export default function RestoreModal({
   specs,
+  error,
   busy,
   onRestore,
   onStartFresh,
 }: {
   specs: RestorableSpec[];
+  error: string | null;
   busy: boolean;
   onRestore: () => void;
   onStartFresh: () => void;
 }) {
+  const retrying = specs.some((spec) => spec.reason);
   return (
-    <Modal title="Restore your sessions?" onClose={onStartFresh} wide>
+    <Modal title={retrying ? "Some sessions couldn't be restored" : "Restore your sessions?"}
+      onClose={busy ? () => {} : onStartFresh} wide>
+      {error && <p className="mb-3 text-red-400">{error}</p>}
       <p className="mb-3 text-neutral-300">
         multiclaude was restarted. {specs.length} session{specs.length === 1 ? "" : "s"} from last
         time {specs.length === 1 ? "isn't" : "aren't"} running. Bring{" "}
@@ -37,7 +43,10 @@ export default function RestoreModal({
             key={s.id}
             className="flex items-center justify-between gap-3 border-b border-neutral-800 px-3 py-1.5 text-sm last:border-b-0"
           >
-            <span className="font-medium text-neutral-100">{s.title}</span>
+            <div>
+              <span className="font-medium text-neutral-100">{s.title}</span>
+              {s.reason && <p className="text-red-400">{s.reason}</p>}
+            </div>
             <span className="truncate font-mono text-xs text-neutral-500" title={s.cwd}>
               {s.cwd}
             </span>
@@ -50,10 +59,10 @@ export default function RestoreModal({
       </p>
       <div className="flex justify-end gap-2">
         <Button onClick={onStartFresh} disabled={busy}>
-          Start fresh
+          {retrying ? "Continue without these sessions" : "Start fresh"}
         </Button>
         <Button kind="primary" onClick={onRestore} disabled={busy}>
-          {busy ? "Restoring…" : `Restore ${specs.length} session${specs.length === 1 ? "" : "s"}`}
+          {busy ? "Restoring…" : retrying ? "Retry restore" : `Restore ${specs.length} session${specs.length === 1 ? "" : "s"}`}
         </Button>
       </div>
     </Modal>

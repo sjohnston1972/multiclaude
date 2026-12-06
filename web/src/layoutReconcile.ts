@@ -38,17 +38,6 @@ function emptyLayout(): IJsonModel {
   };
 }
 
-function terminalTabSessionIds(model: Model): Set<string> {
-  const ids = new Set<string>();
-  model.visitNodes((n: Node) => {
-    if (n.getType() === "tab" && (n as TabNode).getComponent() === "terminal") {
-      const sid = (n as TabNode).getConfig()?.sessionId;
-      if (sid) ids.add(sid);
-    }
-  });
-  return ids;
-}
-
 function firstTabsetId(model: Model): string | undefined {
   let id: string | undefined;
   model.visitNodes((n: Node) => {
@@ -89,7 +78,16 @@ export function reconcileLayout(
   live: SessionRef[]
 ): { model: Model; needsDefault: boolean; tabsetId?: string } {
   const model = Model.fromJson(saved ?? emptyLayout());
-  const shown = terminalTabSessionIds(model);
+  const liveIds = new Set(live.map((session) => session.id));
+  const shown = new Set<string>();
+  const staleTabs: string[] = [];
+  model.visitNodes((node) => {
+    if (node.getType() !== "tab" || (node as TabNode).getComponent() !== "terminal") return;
+    const sid = (node as TabNode).getConfig()?.sessionId;
+    if (liveIds.has(sid)) shown.add(sid);
+    else staleTabs.push(node.getId());
+  });
+  for (const id of staleTabs) model.doAction(Actions.deleteTab(id));
   const tabsetId = firstTabsetId(model);
 
   for (const s of live) {

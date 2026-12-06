@@ -1,4 +1,5 @@
 // Exercises the REST API: session create/list/ensure/kill and state roundtrip.
+import { fileURLToPath } from "node:url";
 const BASE = `http://127.0.0.1:${process.env.MULTICLAUDE_PORT ?? 3001}`;
 let failures = 0;
 
@@ -31,9 +32,18 @@ check("bad folder rejected", bad.status === 400);
 const ensured = await j(await post(`/api/sessions/${created.id}/ensure`, {}));
 check("ensure existing", ensured.created === false);
 
-// ensure new id → created:true with cwd
-const ensured2 = await j(await post(`/api/sessions/test-ensure-1/ensure`, { cwd: "C:\\cloudflare_projects" }));
-check("ensure respawn", ensured2.created === true && ensured2.cwd === "C:\\cloudflare_projects");
+// Unknown IDs are stale tabs, not an instruction to start a blank shell.
+const missing = await post("/api/sessions/test-ensure-1/ensure", { cwd: "C:\\cloudflare_projects" });
+check("ensure rejects unknown id", missing.status === 404);
+
+for (const cwd of ["\\\\localhost\\share", ".", "C:relative", 42, fileURLToPath(import.meta.url)]) {
+  const results = await Promise.all([
+    post("/api/sessions", { cwd }),
+    post("/api/sessions/test-ensure-1/ensure", { cwd }),
+    post(`/api/sessions/${created.id}/cd`, { path: cwd }),
+  ]);
+  check(`session routes reject invalid folder ${JSON.stringify(cwd)}`, results.every((r) => r.status === 400));
+}
 
 // state roundtrip
 const putRes = await fetch(BASE + "/api/state", {
@@ -46,14 +56,20 @@ const state = await j(await fetch(BASE + "/api/state"));
 check("state roundtrip", state.layout?.marker === "api-test" && state.settings.fontSize === 16);
 check("recent folders recorded", state.recentFolders.includes("C:\\cloudflare_projects"));
 
-// kill both test sessions
-for (const id of [created.id, "test-ensure-1"]) {
-  const del = await fetch(`${BASE}/api/sessions/${id}`, { method: "DELETE" });
-  check(`kill ${id}`, del.ok);
-}
+const del = await fetch(`${BASE}/api/sessions/${created.id}`, { method: "DELETE" });
+check("kill created session", del.ok);
 await new Promise((r) => setTimeout(r, 1500));
 const after = await j(await fetch(BASE + "/api/sessions"));
 check("sessions gone after kill", !after.some((s) => s.id === created.id || s.id === "test-ensure-1"));
+
+const overflow = await fetch(BASE + "/api/state", {
+  method: "PUT",
+  headers: { "content-type": "application/json" },
+  body: '{"settings":{"fontSize":1e400,"scrollback":-1e400}}',
+});
+const settingsAfter = (await j(await fetch(BASE + "/api/state"))).settings;
+check("non-finite settings ignored", overflow.ok &&
+  settingsAfter.fontSize === state.settings.fontSize && settingsAfter.scrollback === state.settings.scrollback);
 
 // restore default settings so the user's state isn't left with test values
 await fetch(BASE + "/api/state", {

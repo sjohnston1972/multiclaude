@@ -63,5 +63,8 @@ check("saved tab + same live session -> no dup", ids(r.model).join() === "a", id
 r = reconcileLayout(layoutWith("a"), [S("a"), S("b")]);
 check("saved tab A + live A,B -> A,B shown", ids(r.model).join() === "a,b", ids(r.model).join());
 
+r = reconcileLayout(layoutWith("killed"), [S("live")]);
+check("stale saved terminal is removed and live session gets a tab", ids(r.model).join() === "live");
+
 console.log(failures === 0 ? "ALL PASS" : `${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

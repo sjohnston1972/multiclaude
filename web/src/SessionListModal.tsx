@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, SessionInfo } from "./api";
 import { Button, Modal } from "./components";
+import { copyToClipboard } from "./clipboard";
 
 /**
  * Shows every live session the server holds — attached to a tab or running
@@ -28,14 +29,13 @@ export default function SessionListModal({
   const [confirmAll, setConfirmAll] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
-  const copyPath = (s: SessionInfo) => {
-    navigator.clipboard.writeText(s.cwd).then(
-      () => {
-        setCopied(s.id);
-        setTimeout(() => setCopied((c) => (c === s.id ? null : c)), 1500);
-      },
-      () => setError("Couldn't copy to clipboard")
-    );
+  const copyPath = async (s: SessionInfo) => {
+    if (await copyToClipboard(s.cwd)) {
+      setCopied(s.id);
+      setTimeout(() => setCopied((c) => (c === s.id ? null : c)), 1500);
+    } else {
+      setError("Couldn't copy to clipboard");
+    }
   };
 
   const revealFolder = (s: SessionInfo) => {
@@ -75,7 +75,6 @@ export default function SessionListModal({
                 kind="danger"
                 onClick={() => {
                   setConfirmAll(false);
-                  setSessions([]); // optimistic — the server confirms in ~1s
                   void onKillAll().then(refresh);
                 }}
               >
@@ -149,8 +148,6 @@ export default function SessionListModal({
                     <Button
                       kind="danger"
                       onClick={() => {
-                        // Optimistic: drop the row now; the server confirms in ~1s.
-                        setSessions((prev) => prev?.filter((x) => x.id !== s.id) ?? prev);
                         void onKill(s).then(refresh);
                       }}
                     >

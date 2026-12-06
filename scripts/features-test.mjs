@@ -23,7 +23,7 @@ function attach(id) {
   const box = { out: "" };
   ws.on("message", (m) => {
     const j = JSON.parse(m);
-    if (j.type === "output") box.out += j.data;
+    if (j.type === "output" || j.type === "replay") box.out += j.data;
   });
   return { ws, box };
 }
@@ -37,6 +37,17 @@ await new Promise((r) => setTimeout(r, 1500));
 const strip = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
 check("session 1 ran broadcast", strip(a1.box.out).includes("broadcast-xyz"));
 check("session 2 ran broadcast", strip(a2.box.out).includes("broadcast-xyz"));
+const bellAt = async () => {
+  const sessions = await (await fetch(BASE + "/api/sessions")).json();
+  return sessions.find((s) => s.id === s1.id).lastBellAt;
+};
+const beforeTitle = await bellAt();
+a1.ws.send(JSON.stringify({ type: "input", data: "$Host.UI.RawUI.WindowTitle = 'multiclaude-title-test'\r" }));
+await new Promise((r) => setTimeout(r, 1000));
+check("changing the console title does not ring the bell", await bellAt() === beforeTitle);
+a1.ws.send(JSON.stringify({ type: "input", data: "[Console]::Write([char]7)\r" }));
+await new Promise((r) => setTimeout(r, 1000));
+check("standalone BEL rings the bell", await bellAt() > beforeTitle);
 a1.ws.close();
 a2.ws.close();
 

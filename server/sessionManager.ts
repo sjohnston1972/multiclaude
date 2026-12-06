@@ -2,6 +2,8 @@ import pty from "node-pty";
 import { execFile, execFileSync, execSync } from "node:child_process";
 import crypto from "node:crypto";
 import os from "node:os";
+import fs from "node:fs";
+import { trackTerminalBell } from "./terminalBell.js";
 import path from "node:path";
 import { readSessionSpecs, writeSessionSpecs, type SessionSpec } from "./stateStore.js";
 
@@ -99,6 +101,7 @@ export function detectShell(): { shell: string; friendly: string } {
 
 export class SessionManager {
   private sessions = new Map<string, Session>();
+  private pendingKills = new Map<Session, Promise<"exited" | "unconfirmed">>();
   private shell: string;
   readonly shellFriendly: string;
   /** True while the server is shutting down — stops us pruning the restore manifest as ptys die. */
@@ -167,14 +170,28 @@ export class SessionManager {
     return this.restorable.filter((s) => !this.sessions.has(s.id));
   }
 
-  /** Respawn every restorable session with its original id + startup command. */
-  restore(): Session[] {
-    const created = this.restorable
-      .filter((s) => !this.sessions.has(s.id))
-      .map((s) => this.create({ id: s.id, cwd: s.cwd, initialCommand: s.initialCommand }));
-    this.restorable = [];
-    this.writeManifestNow(); // resolve the manifest promptly, not on a debounce
-    return created;
+  /** Restore each saved session independently so one missing folder cannot block the others. */
+  restore(): { restored: Session[]; failed: (SessionSpec & { reason: string })[] } {
+    const restored: Session[] = [];
+    const failed: (SessionSpec & { reason: string })[] = [];
+    for (const spec of this.restorable) {
+      if (this.sessions.has(spec.id)) continue;
+      try {
+        restored.push(this.restoreSaved(spec));
+      } catch (err) {
+        failed.push({ ...spec, reason: `Couldn't reopen the shell: ${(err as Error).message}` });
+      }
+    }
+    this.restorable = failed.map(({ reason, ...spec }) => spec);
+    this.flushManifest();
+    return { restored, failed };
+  }
+
+  private restoreSaved(spec: SessionSpec): Session {
+    if (!fs.statSync(spec.cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error("The saved folder no longer exists or isn't a directory.");
+    }
+    return this.create(spec);
   }
 
   /** User chose "start fresh" — forget the restorable set. */
@@ -237,17 +254,19 @@ export class SessionManager {
       exited: false,
     };
 
+    const hasBell = trackTerminalBell();
     proc.onData((data) => {
       session.lastOutputAt = Date.now();
-      if (data.includes("\x07")) session.lastBellAt = Date.now();
+      if (hasBell(data)) session.lastBellAt = session.lastOutputAt;
       if (session.onFirstOutput) {
         const cb = session.onFirstOutput;
         session.onFirstOutput = undefined;
         cb();
       }
       // Append to the ring buffer, trimming oldest chunks past the cap.
-      session.scrollback.push(data);
-      session.scrollbackLength += data.length;
+      const retained = data.slice(-SCROLLBACK_LIMIT);
+      session.scrollback.push(retained);
+      session.scrollbackLength += retained.length;
       while (session.scrollbackLength > SCROLLBACK_LIMIT && session.scrollback.length > 1) {
         const dropped = session.scrollback.shift()!;
         session.scrollbackLength -= dropped.length;
@@ -257,12 +276,11 @@ export class SessionManager {
 
     proc.onExit(({ exitCode }) => {
       session.exited = true;
+      if (this.sessions.get(id) === session) {
+        this.sessions.delete(id);
+        if (!this.shuttingDown) this.persistManifest();
+      }
       for (const listener of session.exitListeners) listener(exitCode);
-      this.sessions.delete(id);
-      // A session that ends during normal operation (user killed it or typed
-      // exit) shouldn't be restored later — drop it from the manifest. During
-      // shutdown we keep it, so it's there to restore next launch.
-      if (!this.shuttingDown) this.persistManifest();
     });
 
     if (opts.initialCommand) {
@@ -286,11 +304,17 @@ export class SessionManager {
     return session;
   }
 
-  /** Return the existing session or spawn a new shell with this id (used on reattach after a server restart). */
-  ensure(id: string, cwd?: string): { session: Session; created: boolean } {
+  /** Reattach to a live session or bring back its saved startup command. */
+  ensure(id: string): { session: Session; created: boolean } | undefined {
     const existing = this.sessions.get(id);
     if (existing && !existing.exited) return { session: existing, created: false };
-    return { session: this.create({ id, cwd }), created: true };
+
+    const saved = this.restorable.find((spec) => spec.id === id);
+    if (!saved) return undefined;
+    const session = this.restoreSaved(saved);
+    this.restorable = this.restorable.filter((spec) => spec.id !== id);
+    this.flushManifest();
+    return { session, created: true };
   }
 
   write(id: string, data: string): void {
@@ -305,7 +329,8 @@ export class SessionManager {
   changeDir(id: string, dir: string): Session | undefined {
     const s = this.sessions.get(id);
     if (!s || s.exited) return undefined;
-    s.pty.write(`Set-Location -LiteralPath "${dir}"\r`);
+    const literal = dir.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&");
+    s.pty.write(`Set-Location -LiteralPath '${literal}'\r`);
     s.cwd = dir;
     s.title = path.basename(dir) || dir;
     this.persistManifest();
@@ -328,7 +353,8 @@ export class SessionManager {
   resize(id: string, cols: number, rows: number): void {
     const s = this.sessions.get(id);
     if (!s || s.exited) return;
-    if (cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000) {
+    if (Number.isInteger(cols) && Number.isInteger(rows) &&
+        cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000) {
       s.pty.resize(cols, rows);
     }
   }
@@ -360,39 +386,40 @@ export class SessionManager {
    * after. Resolves when the process has actually exited (bounded at 3s), so
    * callers can report an accurate session list the moment we respond.
    */
-  kill(id: string): Promise<boolean> {
+  async kill(id: string): Promise<"missing" | "exited" | "unconfirmed"> {
     const s = this.sessions.get(id);
-    if (!s) return Promise.resolve(false);
-    return new Promise((resolve) => {
-      let done = false;
+    if (!s) return "missing";
+    const pending = this.pendingKills.get(s);
+    if (pending) return pending;
+
+    const kill = new Promise<"exited" | "unconfirmed">((resolve) => {
       const finish = () => {
-        if (done) return;
-        done = true;
         clearTimeout(hardKill);
         clearTimeout(bail);
         s.exitListeners.delete(finish);
-        resolve(true);
+        this.flushManifest();
+        resolve("exited");
       };
+      const hardKill = setTimeout(() => {
+        if (!s.exited) killTree(s.pty.pid);
+      }, KILL_GRACE_MS);
+      const bail = setTimeout(() => {
+        s.exitListeners.delete(finish);
+        resolve("unconfirmed");
+      }, 3000);
       s.exitListeners.add(finish);
       try {
         s.pty.write("\x03");
       } catch {
-        // already gone
+        // The shell may have just exited. Wait for confirmation.
       }
-      const hardKill = setTimeout(() => {
-        if (!s.exited) killTree(s.pty.pid);
-      }, KILL_GRACE_MS);
-      // Safety net: if the process somehow never reports exit, make a final
-      // kill attempt and forget the session anyway, so the session list can't
-      // show a zombie that has really been killed.
-      const bail = setTimeout(() => {
-        if (!s.exited) {
-          killTree(s.pty.pid);
-          this.sessions.delete(id);
-        }
-        finish();
-      }, 3000);
     });
+    this.pendingKills.set(s, kill);
+    try {
+      return await kill;
+    } finally {
+      this.pendingKills.delete(s);
+    }
   }
 
   /**

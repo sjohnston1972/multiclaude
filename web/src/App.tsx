@@ -80,7 +80,7 @@ export default function App() {
   // the sessions the server currently holds. No default session is created —
   // an empty model shows the home screen (Hero) instead.
   const buildModel = useCallback(async (layout: unknown | null) => {
-    const live = await api<SessionInfo[]>("/api/sessions").catch(() => []);
+    const live = await api<SessionInfo[]>("/api/sessions");
     const { model: m } = reconcileLayout(layout as IJsonModel | null, live);
     setModel(m);
     setTabCount(countRenderableTabs(m));
@@ -114,11 +114,19 @@ export default function App() {
     try {
       // Respawns the sessions with their original ids, so the saved layout
       // re-attaches to them exactly as it was.
-      await api("/api/sessions/restore", { method: "POST" });
+      setError(null);
+      const result = await api<{ restored: SessionInfo[]; failed: RestorableSpec[] }>(
+        "/api/sessions/restore", { method: "POST" }
+      );
+      if (result.failed.length) {
+        setRestorable(result.failed);
+        return;
+      }
       setRestorable(null);
       await buildModel(pendingLayoutRef.current);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
       setRestoreBusy(false);
     }
   }, [buildModel]);
@@ -128,21 +136,23 @@ export default function App() {
     try {
       await api("/api/sessions/restore/dismiss", { method: "POST" });
       setRestorable(null);
-      await buildModel(null); // discard the old layout; open one fresh session
+      await buildModel(restorable?.some((spec) => spec.reason) ? pendingLayoutRef.current : null);
     } catch (e) {
       setError((e as Error).message);
       setRestoreBusy(false);
     }
-  }, [buildModel]);
+  }, [buildModel, restorable]);
 
   // ------------------------------------------------------------------ save
-  const persistLayout = useCallback((m: Model) => {
+  const persistLayout = useCallback((m: Model, immediate = false) => {
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => {
-      api("/api/state", { method: "PUT", body: { layout: m.toJson() } }).catch(() => {
-        /* server briefly down — next change retries */
-      });
-    }, 500);
+    const save = () => {
+      saveTimer.current = null;
+      api("/api/state", { method: "PUT", body: { layout: m.toJson() }, keepalive: immediate })
+        .catch((e) => setError(`Couldn't save the layout: ${(e as Error).message}`));
+    };
+    if (immediate) save();
+    else saveTimer.current = setTimeout(save, 500);
   }, []);
 
   // ------------------------------------------------------------ tab helpers
@@ -161,7 +171,8 @@ export default function App() {
   );
 
   const addSessionTab = useCallback(
-    (s: { id: string; title: string; cwd: string }) => {
+    (s: { id: string; title: string; cwd: string; warning?: string }) => {
+      if (s.warning) setError(s.warning);
       if (!model) return;
       const json = tabJson(s);
       const added = layoutRef.current?.addTabToActiveTabSet(json);
@@ -235,7 +246,13 @@ export default function App() {
           method: "POST",
           body: { path: folder },
         });
+        if (info.warning) setError(info.warning);
         if (model) {
+          const tab = model.getNodeById(tabId) as TabNode | undefined;
+          if (!tab) return;
+          model.doAction(Actions.updateNodeAttributes(tabId, {
+            config: { ...tab.getConfig(), cwd: info.cwd },
+          }));
           model.doAction(Actions.renameTab(tabId, info.title));
           // Let the auto-title refresh keep this name (don't treat it as a manual rename).
           autoTitleRef.current[sessionId] = info.title;
@@ -271,18 +288,19 @@ export default function App() {
     async (killSession: boolean) => {
       if (!confirmClose || !model) return;
       if (killSession) {
-        // Fire and forget — the tab should close instantly; the server takes
-        // ~1s to Ctrl-C and reap the process in the background.
-        api(`/api/sessions/${encodeURIComponent(confirmClose.sessionId)}`, {
-          method: "DELETE",
-        }).catch(() => {
-          /* already dead is fine */
-        });
+        try {
+          await api(`/api/sessions/${encodeURIComponent(confirmClose.sessionId)}`, {
+            method: "DELETE",
+          });
+        } catch (e) {
+          setError((e as Error).message);
+          return;
+        }
       }
       // doAction bypasses onAction, so no confirmation loop.
       model.doAction(Actions.deleteTab(confirmClose.tabId));
       setConfirmClose(null);
-      persistLayout(model);
+      persistLayout(model, true);
     },
     [confirmClose, model, persistLayout]
   );
@@ -370,13 +388,16 @@ export default function App() {
           const tab = collectTerminalTabs().find(
             (t) => (t.getConfig() as { sessionId: string })?.sessionId === s.id
           );
-          if (tab) model.doAction(Actions.deleteTab(tab.getId()));
+          if (tab) {
+            model.doAction(Actions.deleteTab(tab.getId()));
+            persistLayout(model, true);
+          }
         }
       } catch (e) {
         setError((e as Error).message);
       }
     },
-    [model, collectTerminalTabs]
+    [model, collectTerminalTabs, persistLayout]
   );
 
   // ------------------------------------- title refresh + activity indicators
@@ -392,19 +413,16 @@ export default function App() {
       setLiveSessions(list);
       const byId = new Map(list.map((s) => [s.id, s]));
       const newDots: Record<string, boolean> = {};
+      for (const s of list) sessionTitlesRef.current[s.id] = s.title;
       collectTerminalTabs().forEach((tab) => {
         const sid = (tab.getConfig() as { sessionId: string })?.sessionId;
         const s = sid ? byId.get(sid) : undefined;
         if (!s) return;
         sessionTitlesRef.current[sid] = tab.getName() || s.title;
 
-        if (tab.isVisible()) {
+        if (tab.isVisible() && document.visibilityState === "visible" && document.hasFocus()) {
           // Seen right now — no dot.
           lastSeenRef.current[sid] = Date.now();
-        } else if (s.lastBellAt > (lastSeenRef.current[sid] ?? loadTimeRef.current)) {
-          // Background session rang the terminal bell since we last looked —
-          // that's claude (or any CLI) asking for attention, e.g. "done".
-          newDots[sid] = true;
         }
 
         // Keep tab titles in sync with folder + git branch, but never clobber
@@ -415,6 +433,11 @@ export default function App() {
           autoTitleRef.current[sid] = s.title;
         }
       });
+      for (const s of list) {
+        if (s.lastBellAt > (lastSeenRef.current[s.id] ?? loadTimeRef.current)) {
+          newDots[s.id] = true;
+        }
+      }
       setDots(newDots);
     };
     void tick();
@@ -489,10 +512,18 @@ export default function App() {
 
   const killAllFromList = useCallback(async () => {
     try {
-      await api("/api/sessions", { method: "DELETE" });
+      const result = await api<{ killedIds: string[]; failed: string[] }>(
+        "/api/sessions", { method: "DELETE" }
+      );
       if (model) {
-        collectTerminalTabs().forEach((t) => model.doAction(Actions.deleteTab(t.getId())));
-        persistLayout(model);
+        const killed = new Set(result.killedIds);
+        for (const tab of collectTerminalTabs()) {
+          if (killed.has(tab.getConfig()?.sessionId)) model.doAction(Actions.deleteTab(tab.getId()));
+        }
+        persistLayout(model, true);
+      }
+      if (result.failed.length) {
+        setError(`Couldn't confirm that ${result.failed.length} of the shells exited. Try again from Sessions.`);
       }
     } catch (e) {
       setError((e as Error).message);
@@ -572,11 +603,10 @@ export default function App() {
   const factory = useCallback(
     (node: TabNode) => {
       if (node.getComponent() === "terminal") {
-        const cfg = (node.getConfig() ?? {}) as { sessionId: string; cwd?: string };
+        const cfg = (node.getConfig() ?? {}) as { sessionId: string };
         return (
           <TerminalPane
             sessionId={cfg.sessionId}
-            cwd={cfg.cwd}
             node={node}
             fontSize={settings.fontSize}
             scrollback={settings.scrollback}
@@ -612,6 +642,7 @@ export default function App() {
         {restorable ? (
           <RestoreModal
             specs={restorable}
+            error={error}
             busy={restoreBusy}
             onRestore={() => void doRestore()}
             onStartFresh={() => void doStartFresh()}

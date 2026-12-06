@@ -66,7 +66,10 @@ export function readState(): AppState {
     const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     return {
       layout: raw.layout ?? null,
-      settings: { ...DEFAULT_STATE.settings, ...(raw.settings ?? {}) },
+      settings: {
+        fontSize: Number.isFinite(raw.settings?.fontSize) ? raw.settings.fontSize : DEFAULT_STATE.settings.fontSize,
+        scrollback: Number.isFinite(raw.settings?.scrollback) ? raw.settings.scrollback : DEFAULT_STATE.settings.scrollback,
+      },
       recentFolders: Array.isArray(raw.recentFolders) ? raw.recentFolders.slice(0, 10) : [],
     };
   } catch {
@@ -82,8 +85,13 @@ export function writeState(state: AppState): void {
   fs.renameSync(tmp, stateFile);
 }
 
-export function rememberFolder(folder: string): void {
+export function rememberFolder(folder: string): string | undefined {
   const state = readState();
   state.recentFolders = [folder, ...state.recentFolders.filter((f) => f !== folder)].slice(0, 10);
-  writeState(state);
+  try {
+    writeState(state);
+  } catch (err) {
+    console.error("multiclaude: couldn't save recent folders:", (err as Error).message);
+    return "Couldn't save this folder in Recent Workspaces. The shell is still available.";
+  }
 }
