@@ -29,10 +29,23 @@ emit({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read",
 if (scenario === "limit") {
   const reset = new Date(Date.now() + 90 * 60 * 1000).toISOString();
   emit({
-    type: "assistant",
-    message: { content: [{ type: "text", text: `You've hit your session limit. Access resets at ${reset}.` }] },
+    type: "result",
+    subtype: "error_max_turns",
+    is_error: true,
+    result: `You've hit your session limit. Access resets at ${reset}.`,
+    total_cost_usd: 0.0,
+    session_id: "stub-session",
   });
-  emit({ type: "result", subtype: "error_max_turns", is_error: true, total_cost_usd: 0.0, session_id: "stub-session" });
+  process.exit(1);
+}
+
+if (scenario === "prose-limit") {
+  // Assistant prose quotes a usage-limit message, then the turn fails for an unrelated reason.
+  emit({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "Testing error string: You've hit your session limit · resets 9am." }] },
+  });
+  process.stderr.write("API Error: Connection closed mid-response.\n");
   process.exit(1);
 }
 

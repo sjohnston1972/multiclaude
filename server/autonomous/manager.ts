@@ -202,7 +202,8 @@ export class AutonomousManager {
   private invoked = false; // false → this is the run's first invocation
   private looping = false;
   private runGen = 0;
-  private turnText = ""; // accumulated text for the current turn (limit detection)
+  private turnText = ""; // accumulated output for failure summaries
+  private errorText = ""; // error/result/stderr/raw only — never assistant prose (usage-limit detection)
   private delayTimer: ReturnType<typeof setTimeout> | null = null;
   private delayResolve: (() => void) | null = null;
   private resumeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -326,6 +327,7 @@ export class AutonomousManager {
         }
         this.setState("running");
         this.turnText = "";
+        this.errorText = "";
         this.turnStartAt = Date.now();
         // Fresh mode (default): every turn is its own conversation, so cost per
         // turn stays flat instead of growing with the transcript. The run's
@@ -360,12 +362,12 @@ export class AutonomousManager {
         // local burned fable → opus → sonnet in 12 attempts over 5 minutes, then
         // slept anyway — and left the run permanently on sonnet long after the
         // limit had cleared. The downgrade was pure loss. Check this first.
-        if (isUsageLimit(this.turnText)) {
-          this.wakeAt = parseResetTime(this.turnText, Date.now()) + Math.floor(Math.random() * RESET_JITTER_MS);
+        if (isUsageLimit(this.errorText)) {
+          this.wakeAt = parseResetTime(this.errorText, Date.now()) + Math.floor(Math.random() * RESET_JITTER_MS);
           this.pushEvent("usage-limit", {
             model: this.activeModel,
             wakeAt: this.wakeAt,
-            detail: tail(this.turnText),
+            detail: tail(this.errorText),
           });
           this.setState("sleeping");
           this.scheduleResume(gen);
@@ -586,6 +588,7 @@ export class AutonomousManager {
         const s = d.toString();
         this.pushEvent("stderr", { text: s });
         this.turnText += " " + s;
+        this.errorText += " " + s;
       });
 
       child.on("close", (code) => {
@@ -605,6 +608,9 @@ export class AutonomousManager {
 
     const p = ev.payload as {
       message?: { content?: Array<Record<string, unknown>> };
+      is_error?: boolean;
+      result?: unknown;
+      error?: unknown;
       total_cost_usd?: number;
       usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
     };
@@ -617,7 +623,12 @@ export class AutonomousManager {
         }
       }
     } else if (ev.kind === "result") {
-      this.turnText += " " + JSON.stringify(ev.payload);
+      const resultStr = JSON.stringify(ev.payload);
+      this.turnText += " " + resultStr;
+      if (p.is_error !== false || typeof p.error === "string") {
+        const errPart = typeof p.result === "string" ? p.result : typeof p.error === "string" ? p.error : resultStr;
+        this.errorText += " " + errPart;
+      }
       if (typeof p.total_cost_usd === "number") this.costUsd += p.total_cost_usd;
       // Each turn's result carries that turn's cumulative token usage — sum for a run-wide cache-hit %.
       if (p.usage) {
@@ -625,8 +636,14 @@ export class AutonomousManager {
         this.usage.inputUncached += p.usage.input_tokens ?? 0;
         this.usage.cacheCreation += p.usage.cache_creation_input_tokens ?? 0;
       }
+    } else if (ev.kind === "error") {
+      const errStr = JSON.stringify(ev.payload);
+      this.turnText += " " + errStr;
+      this.errorText += " " + errStr;
     } else if (ev.kind === "raw") {
-      this.turnText += " " + (p as unknown as { line?: string }).line;
+      const line = (p as unknown as { line?: string }).line ?? "";
+      this.turnText += " " + line;
+      this.errorText += " " + line;
     }
   }
 
