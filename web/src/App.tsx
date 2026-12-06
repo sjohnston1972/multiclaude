@@ -39,6 +39,7 @@ export default function App() {
   const [model, setModel] = useState<Model | null>(null);
   const [settings, setSettings] = useState<AppSettings>({ fontSize: 14, scrollback: 10000 });
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [showSessions, setShowSessions] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [showAutonomous, setShowAutonomous] = useState(false);
@@ -615,6 +616,12 @@ export default function App() {
     return () => clearTimeout(t);
   }, [error]);
 
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 12000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
   if (!model) {
     return (
       <div className="flex h-full items-center justify-center bg-neutral-950 text-neutral-400">
@@ -749,6 +756,7 @@ export default function App() {
         <NewSessionDialog
           onCreated={addSessionTab}
           onClose={() => setShowNew(false)}
+          onWarning={setNotice}
           onAutonomous={() => {
             setShowNew(false);
             setShowAutonomous(true);
@@ -850,9 +858,25 @@ export default function App() {
         </Modal>
       )}
 
-      {error && (
-        <div className="absolute bottom-3 right-3 z-50 max-w-md rounded border border-red-800 bg-red-950 px-4 py-2 text-sm text-red-200 shadow-lg">
-          {error}
+      {(error || notice) && (
+        <div className="absolute bottom-3 right-3 z-50 flex max-w-md flex-col gap-2">
+          {notice && (
+            <div className="flex items-start justify-between gap-3 rounded border border-amber-700 bg-amber-950 px-4 py-2 text-sm text-amber-200 shadow-lg">
+              <span>⚠ {notice}</span>
+              <button
+                onClick={() => setNotice(null)}
+                className="text-amber-300 hover:text-white"
+                title="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          )}
+          {error && (
+            <div className="rounded border border-red-800 bg-red-950 px-4 py-2 text-sm text-red-200 shadow-lg">
+              {error}
+            </div>
+          )}
         </div>
       )}
     </div>

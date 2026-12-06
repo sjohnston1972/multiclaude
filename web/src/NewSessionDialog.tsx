@@ -34,11 +34,14 @@ export default function NewSessionDialog({
   onCreated,
   onClose,
   onAutonomous,
+  onWarning,
 }: {
   onCreated: (s: SessionInfo) => void;
   onClose: () => void;
   /** Hand off to the dedicated Autonomous-run launcher (Step 17). */
   onAutonomous?: () => void;
+  /** Surface non-fatal workspace-creation warnings (e.g. git init / starter file) after the dialog closes. */
+  onWarning?: (message: string) => void;
 }) {
   const [mode, setMode] = useState<Mode>("folder");
   const [browse, setBrowse] = useState<BrowseResult | null>(null);
@@ -86,7 +89,7 @@ export default function NewSessionDialog({
     }
   }, [mode, repos, ghError]);
 
-  const createSession = async (cwd?: string) => {
+  const createSession = async (cwd?: string, warning?: string) => {
     setBusy("Starting session…");
     setError(null);
     try {
@@ -98,9 +101,11 @@ export default function NewSessionDialog({
         body: { cwd, autoClaude, worktree, skipPermissions },
       });
       onCreated(s);
+      if (warning) onWarning?.(warning);
       onClose();
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message;
+      setError(warning ? `${warning} (${msg})` : msg);
       setBusy(null);
     }
   };
@@ -110,6 +115,7 @@ export default function NewSessionDialog({
     const wantPublish = newFolderGit && newFolderPublish;
     setBusy("Creating folder…");
     setError(null);
+    let warning = "";
     try {
       const r = await api<{ path: string; gitWarning?: string; fileWarning?: string }>("/api/mkdir", {
         method: "POST",
@@ -120,7 +126,7 @@ export default function NewSessionDialog({
           file: addFile && fileName.trim() ? { name: fileName.trim(), content: fileContent } : undefined,
         },
       });
-      if (r.gitWarning || r.fileWarning) setError(r.gitWarning ?? r.fileWarning ?? null); // non-fatal
+      warning = [r.fileWarning, r.gitWarning].filter(Boolean).join(" ");
       if (wantPublish) {
         // For a nested path the repo is named after the final folder only.
         const repoName = basename(r.path);
@@ -130,9 +136,10 @@ export default function NewSessionDialog({
           body: { path: r.path, name: repoName, visibility: newFolderVisibility },
         });
       }
-      await createSession(r.path);
+      await createSession(r.path, warning || undefined);
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message;
+      setError(warning ? `${warning} (${msg})` : msg);
       setBusy(null);
     }
   };
