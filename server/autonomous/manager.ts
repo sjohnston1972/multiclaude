@@ -156,6 +156,7 @@ interface ViewerSocket {
   readyState: number;
   send(data: string): void;
   on(event: "close", cb: () => void): void;
+  close?(): void;
 }
 
 /**
@@ -173,9 +174,17 @@ export function attachAutonomousViewer(ws: ViewerSocket, manager: AutonomousMana
   send({ type: "replay", events: manager.getEvents(), status: manager.getStatus() });
   const offEvent = manager.onEvent((event) => send({ type: "event", event }));
   const offState = manager.onState(() => send({ type: "status", status: manager.getStatus() }));
+  const offViewer = manager.registerViewer(() => {
+    try {
+      ws.close?.();
+    } catch {
+      /* already closed */
+    }
+  });
   ws.on("close", () => {
     offEvent();
     offState();
+    offViewer();
   });
 }
 
@@ -195,6 +204,7 @@ export class AutonomousManager {
   private seq = 0;
   private eventListeners = new Set<(ev: AutonomousEvent) => void>();
   private stateListeners = new Set<(s: AutonomousState) => void>();
+  private viewerClosers = new Set<() => void>();
   private child: ChildProcess | null = null;
   private activeChildExit: Promise<void> | null = null;
   private pendingStop: Promise<void> | null = null;
@@ -230,6 +240,7 @@ export class AutonomousManager {
     // call use --resume.
     this.invoked = config.startResumed ?? false;
     this.activeModel = config.model ?? "sonnet";
+    this.costUsd = config.initialCostUsd ?? 0;
   }
 
   getState(): AutonomousState {
@@ -269,6 +280,17 @@ export class AutonomousManager {
   onState(fn: (s: AutonomousState) => void): () => void {
     this.stateListeners.add(fn);
     return () => this.stateListeners.delete(fn);
+  }
+
+  /** Track attached viewer sockets so relaunch/rollback can close stale connections cleanly. */
+  registerViewer(close: () => void): () => void {
+    this.viewerClosers.add(close);
+    return () => this.viewerClosers.delete(close);
+  }
+
+  closeViewers(): void {
+    for (const close of [...this.viewerClosers]) close();
+    this.viewerClosers.clear();
   }
 
   private setState(s: AutonomousState): void {

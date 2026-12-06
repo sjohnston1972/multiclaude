@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { TabNode } from "flexlayout-react";
+import { Actions, type TabNode } from "flexlayout-react";
 import AutonomousSidePane from "./AutonomousSidePane";
 
 /**
@@ -66,6 +66,7 @@ function fmtDuration(ms: number): string {
 export default function AutonomousTab({
   tabId,
   taskName,
+  node,
 }: {
   tabId: string;
   taskName?: string;
@@ -74,6 +75,10 @@ export default function AutonomousTab({
   const [status, setStatus] = useState<Status | null>(null);
   const [events, setEvents] = useState<AutoEvent[]>([]);
   const [conn, setConn] = useState<"connecting" | "open" | "closed">("connecting");
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [gone, setGone] = useState(false);
+  const [connectEpoch, setConnectEpoch] = useState(0);
   const [showRaw, setShowRaw] = useState(false);
   const [showFiles, setShowFiles] = useState(true);
   const [copied, setCopied] = useState(false);
@@ -88,13 +93,19 @@ export default function AutonomousTab({
   const logRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (gone) {
+      setConn("closed");
+      return;
+    }
     let closed = false;
     let ws: WebSocket | null = null;
     let retry: ReturnType<typeof setTimeout> | null = null;
 
     // Reconnect on drop (server restart, relaunch of a dead run) — replay resets
-    // the event list, so reconnecting never duplicates. Like TerminalPane.
+    // the event list, so reconnecting never duplicates. Stop reconnecting when the
+    // server tells us the run isn't live or is gone (404).
     const connect = () => {
+      let stopReconnecting = false;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       ws = new WebSocket(`${proto}://${location.host}/ws/autonomous?tab=${encodeURIComponent(tabId)}`);
       setConn("connecting");
@@ -102,6 +113,7 @@ export default function AutonomousTab({
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data as string);
         if (msg.type === "replay") {
+          setWsError(null);
           const incoming = Array.isArray(msg.events) ? msg.events : [];
           setEvents(incoming.length > MAX_CLIENT_EVENTS ? incoming.slice(-MAX_CLIENT_EVENTS) : incoming);
           setStatus(msg.status ?? null);
@@ -114,11 +126,44 @@ export default function AutonomousTab({
         } else if (msg.type === "status") {
           setStatus(msg.status);
           statusRef.current = { s: msg.status, at: Date.now() };
+        } else if (msg.type === "error") {
+          stopReconnecting = true;
+          setWsError(typeof msg.message === "string" ? msg.message : "Autonomous stream error.");
+          // Hydrate last-known status/cost from the persisted record, or mark gone on 404.
+          fetch(`/api/autonomous/${encodeURIComponent(tabId)}`)
+            .then(async (res) => {
+              if (closed) return;
+              if (res.status === 404) {
+                setGone(true);
+                return;
+              }
+              if (!res.ok) return;
+              const rec = await res.json();
+              const hydrated: Status = {
+                state: rec.state ?? "error",
+                sessionId: rec.sessionId ?? "",
+                currentStep: rec.currentStep ?? null,
+                lastCommit: null,
+                costUsd: typeof rec.costUsd === "number" ? rec.costUsd : 0,
+                cacheHitPct: null,
+                turnElapsedMs: 0,
+                totalElapsedMs: rec.startedAt ? Math.max(0, (rec.lastTurnAt ?? Date.now()) - rec.startedAt) : 0,
+                wakeAt: null,
+                lastError: rec.lastError ?? null,
+                activeModel: rec.activeModel ?? rec.model,
+                fellBackFrom: rec.fellBackFrom ?? null,
+              };
+              setStatus(hydrated);
+              statusRef.current = { s: hydrated, at: Date.now() };
+            })
+            .catch(() => {
+              /* server briefly unreachable */
+            });
         }
       };
       ws.onclose = () => {
         setConn("closed");
-        if (!closed) retry = setTimeout(connect, 2000);
+        if (!closed && !stopReconnecting) retry = setTimeout(connect, 2000);
       };
       ws.onerror = () => ws?.close();
     };
@@ -129,7 +174,7 @@ export default function AutonomousTab({
       if (retry) clearTimeout(retry);
       ws?.close();
     };
-  }, [tabId]);
+  }, [tabId, connectEpoch, gone]);
 
   // 1s tick for the live elapsed clocks.
   useEffect(() => {
@@ -175,10 +220,27 @@ export default function AutonomousTab({
 
   const control = async (action: "pause" | "resume" | "kill" | "rollback") => {
     setBusy(true);
+    setActionError(null);
     try {
-      await fetch(`/api/autonomous/${encodeURIComponent(tabId)}/${action}`, { method: "POST" });
-    } catch {
-      /* status stream reflects the result */
+      const res = await fetch(`/api/autonomous/${encodeURIComponent(tabId)}/${action}`, { method: "POST" });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 404) setGone(true);
+        setActionError(body.error ?? `Couldn't ${action} the run (HTTP ${res.status}).`);
+        return;
+      }
+      if (action === "resume") {
+        setWsError(null);
+        setGone(false);
+        setConnectEpoch((n) => n + 1);
+      } else if (action === "rollback") {
+        setGone(true);
+        if (node) {
+          node.getModel().doAction(Actions.deleteTab(node.getId()));
+        }
+      }
+    } catch (e) {
+      setActionError((e as Error).message || `Couldn't reach the server to ${action} the run.`);
     } finally {
       setBusy(false);
     }
@@ -261,21 +323,36 @@ export default function AutonomousTab({
       {/* R5 — controls */}
       <div className="flex items-center gap-2 border-b border-neutral-800 px-3 py-1.5">
         {st === "running" || st === "sleeping" ? (
-          <button disabled={busy} onClick={() => control("pause")} className="rounded bg-neutral-700 px-2 py-0.5 text-xs text-neutral-100 hover:bg-neutral-600 disabled:opacity-50">
+          <button disabled={busy || gone} onClick={() => control("pause")} className="rounded bg-neutral-700 px-2 py-0.5 text-xs text-neutral-100 hover:bg-neutral-600 disabled:opacity-50">
             Pause
           </button>
         ) : (
-          <button disabled={busy} onClick={() => control("resume")} className="rounded bg-blue-600 px-2 py-0.5 text-xs text-white hover:bg-blue-500 disabled:opacity-50">
+          <button disabled={busy || gone} onClick={() => control("resume")} className="rounded bg-blue-600 px-2 py-0.5 text-xs text-white hover:bg-blue-500 disabled:opacity-50">
             Resume
           </button>
         )}
-        <button disabled={busy} onClick={() => control("kill")} className="rounded bg-neutral-700 px-2 py-0.5 text-xs text-neutral-100 hover:bg-neutral-600 disabled:opacity-50">
+        <button disabled={busy || gone} onClick={() => control("kill")} className="rounded bg-neutral-700 px-2 py-0.5 text-xs text-neutral-100 hover:bg-neutral-600 disabled:opacity-50">
           Kill
         </button>
-        <button disabled={busy} onClick={() => void openRollbackConfirm()} className="rounded bg-red-800 px-2 py-0.5 text-xs text-white hover:bg-red-700 disabled:opacity-50">
+        <button disabled={busy || gone} onClick={() => void openRollbackConfirm()} className="rounded bg-red-800 px-2 py-0.5 text-xs text-white hover:bg-red-700 disabled:opacity-50">
           Rollback
         </button>
       </div>
+
+      {actionError && (
+        <div className="flex items-center justify-between border-b border-red-800 bg-red-950/70 px-3 py-1.5 text-xs text-red-200">
+          <span>✗ {actionError}</span>
+          <button onClick={() => setActionError(null)} className="ml-3 text-red-300 hover:text-white" title="Dismiss">
+            ×
+          </button>
+        </div>
+      )}
+
+      {wsError && (
+        <div className={`border-b px-3 py-1.5 text-xs font-medium ${gone ? "border-red-800 bg-red-950/60 text-red-200" : "border-amber-700 bg-amber-950/40 text-amber-200"}`}>
+          {wsError}
+        </div>
+      )}
 
       {completion && <div className={"border-b px-3 py-1.5 text-xs font-medium " + completion.cls}>{completion.text}</div>}
 
@@ -387,7 +464,7 @@ export default function AutonomousTab({
             </div>
           )}
         </div>
-        {showFiles && <AutonomousSidePane tabId={tabId} currentStep={status?.currentStep ?? null} />}
+        {showFiles && <AutonomousSidePane tabId={tabId} currentStep={status?.currentStep ?? null} stopped={gone} />}
       </div>
     </div>
   );

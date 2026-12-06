@@ -113,7 +113,10 @@ export function createTab(input: CreateTabInput): AutonomousRecord {
   records.set(id, record);
 
   manager.onState((s) => {
+    const st = manager.getStatus();
     record.state = s;
+    record.currentStep = st.currentStep;
+    record.costUsd = st.costUsd;
     record.lastTurnAt = Date.now();
     record.lastError = manager.lastError;
     persist();
@@ -158,11 +161,19 @@ export function relaunchTab(id: string): AutonomousRecord | undefined {
     sessionId: record.sessionId,
     launchTag: record.launchTag ?? undefined,
     startResumed: true,
+    initialCostUsd: record.costUsd,
     spawn: spawnOverride ?? undefined,
   });
   managers.set(id, manager);
+  if (existing) {
+    existing.stop();
+    existing.closeViewers();
+  }
   manager.onState((s) => {
+    const st = manager.getStatus();
     record.state = s;
+    record.currentStep = st.currentStep;
+    record.costUsd = st.costUsd;
     record.lastTurnAt = Date.now();
     record.lastError = manager.lastError;
     persist();
@@ -316,6 +327,7 @@ export async function rollbackTab(id: string): Promise<{ ok: true; command: stri
   } catch {
     /* best effort — the reset already restored tracked files */
   }
+  managers.get(id)?.closeViewers();
   managers.delete(id);
   records.delete(id);
   persist();
