@@ -79,7 +79,6 @@ export function buildClaudeArgs(
     "-p", AUTONOMOUS_PROMPT,
     resume ? "--resume" : "--session-id", conversationId,
     "--output-format", "stream-json",
-    "--include-partial-messages",
     "--verbose",
     "--permission-mode", "acceptEdits",
     "--allowedTools", allowedTools(config.extraAllowRules),
@@ -600,6 +599,8 @@ export class AutonomousManager {
   }
 
   private ingest(ev: ParsedEvent): void {
+    // Partial token deltas render to nothing and would evict real replay events.
+    if (ev.kind === "stream_event") return;
     this.pushEvent(ev.kind, ev.payload);
 
     const p = ev.payload as {

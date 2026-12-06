@@ -42,6 +42,8 @@ interface RollbackPreview {
   uncommitted: string[];
 }
 
+const MAX_CLIENT_EVENTS = 2000;
+
 const STATE_STYLE: Record<string, { label: string; cls: string }> = {
   preflight: { label: "preflight", cls: "bg-neutral-700 text-neutral-200" },
   running: { label: "running", cls: "bg-blue-600 text-white" },
@@ -100,11 +102,15 @@ export default function AutonomousTab({
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data as string);
         if (msg.type === "replay") {
-          setEvents(msg.events ?? []);
+          const incoming = Array.isArray(msg.events) ? msg.events : [];
+          setEvents(incoming.length > MAX_CLIENT_EVENTS ? incoming.slice(-MAX_CLIENT_EVENTS) : incoming);
           setStatus(msg.status ?? null);
           statusRef.current = msg.status ? { s: msg.status, at: Date.now() } : null;
         } else if (msg.type === "event") {
-          setEvents((prev) => [...prev, msg.event]);
+          setEvents((prev) => {
+            const next = [...prev, msg.event];
+            return next.length > MAX_CLIENT_EVENTS ? next.slice(-MAX_CLIENT_EVENTS) : next;
+          });
         } else if (msg.type === "status") {
           setStatus(msg.status);
           statusRef.current = { s: msg.status, at: Date.now() };
