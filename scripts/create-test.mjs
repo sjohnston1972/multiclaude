@@ -61,7 +61,10 @@ check("create-repo rejects leading '-' name", dashRepo.status === 400);
 const dotRepo = await post("/api/github/create", { name: "..", visibility: "private" });
 check("create-repo rejects '..' name", dotRepo.status === 400);
 // existing workspace folder → 409 (multiclaude repo dir won't exist in workspace, so use a name that does)
-const wsRoot = process.env.MULTICLAUDE_WORKSPACES ?? path.join(os.homedir(), "multiclaude-workspaces");
+// Ask the server where ITS workspace root is — guessing from this process's env
+// once made a real GitHub repo when the two disagreed. No answer → skip.
+const wsRoot = (await (await fetch(`${BASE}/api/health`)).json()).workspaceRoot;
+if (!wsRoot) throw new Error("server did not report workspaceRoot — refusing to run the create-repo check");
 fs.mkdirSync(path.join(wsRoot, "mc-exists-test"), { recursive: true });
 const exists = await post("/api/github/create", { name: "mc-exists-test", visibility: "private" });
 check("create-repo rejects existing workspace folder", exists.status === 409, `status ${exists.status}`);

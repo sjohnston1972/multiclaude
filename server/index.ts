@@ -7,7 +7,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "./sessionManager.js";
 import { readState, writeState, rememberFolder } from "./stateStore.js";
-import { registerLauncherRoutes, validateDirPath } from "./launcher.js";
+import { registerLauncherRoutes, validateDirPath, workspaceRoot } from "./launcher.js";
 import { pruneOldImages, registerImageRoutes } from "./images.js";
 import { registerAutonomousRoutes } from "./autonomous/routes.js";
 import { attachAutonomousViewer } from "./autonomous/manager.js";
@@ -122,6 +122,7 @@ app.get("/api/health", async () => ({
   uptimeSeconds: Math.round(process.uptime()),
   lan: LAN_MODE,
   lanUrls: LAN_URLS,
+  workspaceRoot,
   sessions: sessions.list(),
 }));
 
