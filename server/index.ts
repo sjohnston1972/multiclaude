@@ -11,7 +11,7 @@ import { registerLauncherRoutes } from "./launcher.js";
 import { pruneOldImages, registerImageRoutes } from "./images.js";
 import { registerAutonomousRoutes } from "./autonomous/routes.js";
 import { attachAutonomousViewer } from "./autonomous/manager.js";
-import { getManager, getTab, loadPersisted } from "./autonomous/registry.js";
+import { getManager, getTab, loadPersisted, shutdownAutonomous } from "./autonomous/registry.js";
 import { autonomousStatus } from "./autonomous/discovery.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -449,6 +449,7 @@ function shutdown() {
   console.log("\nshutting down — killing sessions...");
   sessions.flushManifest(); // persist the current sessions so they can be restored
   sessions.killAll();
+  shutdownAutonomous();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

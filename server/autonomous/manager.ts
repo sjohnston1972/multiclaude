@@ -1,4 +1,4 @@
-import { spawn, execFile, type ChildProcess } from "node:child_process";
+import { spawn, execFile, execFileSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -131,6 +131,25 @@ function killTree(pid: number, child?: ChildProcess | null, timeoutMs = 3000): P
       finish(true);
     }
   });
+}
+
+/** Synchronous process-tree kill for server shutdown, where async callbacks never run. */
+function killTreeSync(pid: number, child?: ChildProcess | null): void {
+  try {
+    execFileSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+      timeout: 3000,
+    });
+  } catch {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill();
+      } catch {
+        /* already gone */
+      }
+    }
+  }
 }
 
 /** The minimal WebSocket surface a viewer needs — satisfied by the `ws` package and clients alike. */
@@ -641,6 +660,31 @@ export class AutonomousManager {
           ])
         : tkDone;
     }
+  }
+
+  /** Synchronous stop for server shutdown: cancel timers and kill the live process tree immediately. */
+  stopSync(): void {
+    this.runGen++;
+    this.stopped = true;
+    this.looping = false;
+    if (this.delayTimer) {
+      clearTimeout(this.delayTimer);
+      this.delayTimer = null;
+    }
+    if (this.delayResolve) {
+      const r = this.delayResolve;
+      this.delayResolve = null;
+      r();
+    }
+    if (this.resumeTimer) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
+    const child = this.child;
+    this.child = null;
+    this.activeChildExit = null;
+    this.pendingStop = null;
+    if (child?.pid) killTreeSync(child.pid, child);
   }
 
   /** Stop the loop and await confirmed process-tree exit (bounded wait). */

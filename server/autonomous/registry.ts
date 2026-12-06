@@ -322,6 +322,12 @@ export async function rollbackTab(id: string): Promise<{ ok: true; command: stri
   return { ok: true, command };
 }
 
+/** Synchronously stop every live autonomous manager and kill its process tree on server shutdown. */
+export function shutdownAutonomous(): void {
+  for (const m of managers.values()) m.stopSync();
+  managers.clear();
+}
+
 /** Stop and forget everything — used by tests between cases. */
 export function __resetForTests(): void {
   for (const m of managers.values()) m.stop();
