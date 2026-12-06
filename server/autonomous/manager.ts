@@ -89,9 +89,47 @@ export function buildClaudeArgs(
   return args;
 }
 
-/** Terminate the claude process tree (git/npm run as grandchildren) via taskkill — never POSIX signals. */
-function killTree(pid: number): void {
-  execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+/**
+ * Terminate the claude process tree (git/npm run as grandchildren) via taskkill —
+ * never POSIX signals. Uses `stdio: "ignore"` so pipe inheritance can't stall
+ * completion, and falls back to `child.kill()` if taskkill fails or times out.
+ */
+function killTree(pid: number, child?: ChildProcess | null, timeoutMs = 3000): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let tk: ChildProcess | null = null;
+    const finish = (fallbackKill: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (fallbackKill && child && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill();
+        } catch {
+          /* already gone */
+        }
+      }
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        tk?.kill();
+      } catch {
+        /* ignore */
+      }
+      finish(true);
+    }, timeoutMs);
+    try {
+      tk = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      tk.on("close", (code) => finish(code !== 0));
+      tk.on("error", () => finish(true));
+    } catch {
+      finish(true);
+    }
+  });
 }
 
 /** The minimal WebSocket surface a viewer needs — satisfied by the `ws` package and clients alike. */
@@ -139,11 +177,15 @@ export class AutonomousManager {
   private eventListeners = new Set<(ev: AutonomousEvent) => void>();
   private stateListeners = new Set<(s: AutonomousState) => void>();
   private child: ChildProcess | null = null;
+  private activeChildExit: Promise<void> | null = null;
+  private pendingStop: Promise<void> | null = null;
   private stopped = false;
   private invoked = false; // false → this is the run's first invocation
   private looping = false;
+  private runGen = 0;
   private turnText = ""; // accumulated text for the current turn (limit detection)
   private delayTimer: ReturnType<typeof setTimeout> | null = null;
+  private delayResolve: (() => void) | null = null;
   private resumeTimer: ReturnType<typeof setTimeout> | null = null;
 
   // --- status-strip fields (R2) ---
@@ -232,115 +274,134 @@ export class AutonomousManager {
 
   async start(): Promise<void> {
     if (this.looping) return;
+    if (this.resumeTimer) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
+    this.wakeAt = null;
     this.stopped = false;
     this.looping = true;
-    await this.loop();
+    const gen = ++this.runGen;
+    await this.loop(gen);
   }
 
-  private async loop(): Promise<void> {
-    while (!this.stopped) {
-      if (fs.existsSync(path.join(this.config.cwd, "DONE"))) {
-        this.setState(this.blockersPresent() ? "blocked" : "done");
-        break;
-      }
-      const problem = this.stateFileProblem();
-      if (problem) {
-        this.lastError = problem;
+  private async loop(gen: number): Promise<void> {
+    const stale = () => this.stopped || gen !== this.runGen;
+    try {
+      while (!stale()) {
+        if (this.pendingStop) {
+          const wait = this.pendingStop;
+          await wait;
+          if (this.pendingStop === wait) this.pendingStop = null;
+          if (stale()) return;
+        }
+        if (fs.existsSync(path.join(this.config.cwd, "DONE"))) {
+          this.setState(this.blockersPresent() ? "blocked" : "done");
+          break;
+        }
+        const problem = this.stateFileProblem();
+        if (problem) {
+          this.lastError = problem;
+          this.setState("error");
+          break;
+        }
+        this.setState("running");
+        this.turnText = "";
+        this.turnStartAt = Date.now();
+        // Fresh mode (default): every turn is its own conversation, so cost per
+        // turn stays flat instead of growing with the transcript. The run's
+        // identity is this.sessionId and is untouched; turn 1 borrows it as its
+        // conversation id so .multiclaude/<task>/'s session file names a real one.
+        const fresh = this.config.freshSessionPerTurn !== false;
+        const resume = fresh ? false : this.invoked;
+        // On turn 1, `invoked` is still false (see the constructor), so this falls
+        // through to `this.sessionId` — the run's persistent UUID doubles as turn
+        // 1's conversation id. Only turn 2+ under fresh mode mints a new one.
+        const conversationId = fresh && this.invoked ? crypto.randomUUID() : this.sessionId;
+        this.invoked = true;
+        this.pushEvent("turn-begin", { conversationId, model: this.activeModel, resumed: resume });
+        const { code } = await this.invokeOnce(resume, conversationId, gen);
+        if (stale()) return;
+        await this.reconcileLastCommit(); // turn boundary — decisions Q2
+        if (stale()) return;
+
+        if (code === 0) {
+          this.retries = 0;
+          await this.delay(this.config.turnDelayMs ?? DEFAULT_TURN_DELAY_MS);
+          if (stale()) return;
+          continue;
+        }
+
+        // A usage limit is ACCOUNT-WIDE — it blocks every model, not just this one.
+        // So neither retrying (the reset is minutes or hours away) nor downgrading
+        // (opus and sonnet hit the identical wall) can possibly help: sleep until it
+        // resets and resume on the model the operator actually chose.
+        //
+        // Observed 2026-07-15: a "hit your session limit · resets 5:50pm" at 16:28
+        // local burned fable → opus → sonnet in 12 attempts over 5 minutes, then
+        // slept anyway — and left the run permanently on sonnet long after the
+        // limit had cleared. The downgrade was pure loss. Check this first.
+        if (isUsageLimit(this.turnText)) {
+          this.wakeAt = parseResetTime(this.turnText, Date.now()) + Math.floor(Math.random() * RESET_JITTER_MS);
+          this.pushEvent("usage-limit", {
+            model: this.activeModel,
+            wakeAt: this.wakeAt,
+            detail: tail(this.turnText),
+          });
+          this.setState("sleeping");
+          this.scheduleResume(gen);
+          return;
+        }
+
+        // Everything else: retry the same model, then downgrade, then stop.
+        // Retrying first is what saves a run from a transient API error — the
+        // failure we've actually observed killing one. Only a failure that
+        // survives every retry is treated as this model being unavailable, so a
+        // network blip can no longer masquerade as exhausted credits.
+        const reason = `exit ${code}`;
+        const backoff = this.config.retryBackoffMs ?? RETRY_BACKOFF_MS;
+        if (this.retries < backoff.length) {
+          const waitMs = backoff[this.retries];
+          this.retries++;
+          this.pushEvent("turn-retry", {
+            model: this.activeModel,
+            attempt: this.retries,
+            of: backoff.length,
+            waitMs,
+            reason,
+            detail: tail(this.turnText),
+          });
+          await this.delay(waitMs);
+          if (stale()) return;
+          continue;
+        }
+
+        const downgrade = nextModel(this.activeModel);
+        if (downgrade) {
+          this.pushEvent("model-fallback", {
+            from: this.activeModel,
+            to: downgrade,
+            reason,
+            detail: tail(this.turnText),
+          });
+          this.fellBackFrom ??= this.activeModel;
+          this.activeModel = downgrade;
+          this.retries = 0; // the new model gets its own retry allowance
+          continue;
+        }
+
+        // Salvage before reporting: a dying run must not leave a dirty tree that
+        // blocks the next launch's clean-tree pre-flight.
+        await this.commitPartialWork(reason);
+        if (stale()) return;
+        // Never fail blank: the output tail is the only clue to an unrecognised stop.
+        this.lastError = `claude (${this.activeModel}) exited with code ${code} after ${backoff.length} retries and no model left to fall back to: ${tail(this.turnText)}`;
         this.setState("error");
         break;
       }
-      this.setState("running");
-      this.turnText = "";
-      this.turnStartAt = Date.now();
-      // Fresh mode (default): every turn is its own conversation, so cost per
-      // turn stays flat instead of growing with the transcript. The run's
-      // identity is this.sessionId and is untouched; turn 1 borrows it as its
-      // conversation id so .multiclaude/<task>/'s session file names a real one.
-      const fresh = this.config.freshSessionPerTurn !== false;
-      const resume = fresh ? false : this.invoked;
-      // On turn 1, `invoked` is still false (see the constructor), so this falls
-      // through to `this.sessionId` — the run's persistent UUID doubles as turn
-      // 1's conversation id. Only turn 2+ under fresh mode mints a new one.
-      const conversationId = fresh && this.invoked ? crypto.randomUUID() : this.sessionId;
-      this.invoked = true;
-      this.pushEvent("turn-begin", { conversationId, model: this.activeModel, resumed: resume });
-      const { code } = await this.invokeOnce(resume, conversationId);
-      await this.reconcileLastCommit(); // turn boundary — decisions Q2
-      if (this.stopped) return;
-
-      if (code === 0) {
-        this.retries = 0;
-        await this.delay(this.config.turnDelayMs ?? DEFAULT_TURN_DELAY_MS);
-        continue;
-      }
-
-      // A usage limit is ACCOUNT-WIDE — it blocks every model, not just this one.
-      // So neither retrying (the reset is minutes or hours away) nor downgrading
-      // (opus and sonnet hit the identical wall) can possibly help: sleep until it
-      // resets and resume on the model the operator actually chose.
-      //
-      // Observed 2026-07-15: a "hit your session limit · resets 5:50pm" at 16:28
-      // local burned fable → opus → sonnet in 12 attempts over 5 minutes, then
-      // slept anyway — and left the run permanently on sonnet long after the
-      // limit had cleared. The downgrade was pure loss. Check this first.
-      if (isUsageLimit(this.turnText)) {
-        this.wakeAt = parseResetTime(this.turnText, Date.now()) + Math.floor(Math.random() * RESET_JITTER_MS);
-        this.pushEvent("usage-limit", {
-          model: this.activeModel,
-          wakeAt: this.wakeAt,
-          detail: tail(this.turnText),
-        });
-        this.setState("sleeping");
-        this.scheduleResume();
-        return;
-      }
-
-      // Everything else: retry the same model, then downgrade, then stop.
-      // Retrying first is what saves a run from a transient API error — the
-      // failure we've actually observed killing one. Only a failure that
-      // survives every retry is treated as this model being unavailable, so a
-      // network blip can no longer masquerade as exhausted credits.
-      const reason = `exit ${code}`;
-      const backoff = this.config.retryBackoffMs ?? RETRY_BACKOFF_MS;
-      if (this.retries < backoff.length) {
-        const waitMs = backoff[this.retries];
-        this.retries++;
-        this.pushEvent("turn-retry", {
-          model: this.activeModel,
-          attempt: this.retries,
-          of: backoff.length,
-          waitMs,
-          reason,
-          detail: tail(this.turnText),
-        });
-        await this.delay(waitMs);
-        if (this.stopped) return;
-        continue;
-      }
-
-      const downgrade = nextModel(this.activeModel);
-      if (downgrade) {
-        this.pushEvent("model-fallback", {
-          from: this.activeModel,
-          to: downgrade,
-          reason,
-          detail: tail(this.turnText),
-        });
-        this.fellBackFrom ??= this.activeModel;
-        this.activeModel = downgrade;
-        this.retries = 0; // the new model gets its own retry allowance
-        continue;
-      }
-
-      // Salvage before reporting: a dying run must not leave a dirty tree that
-      // blocks the next launch's clean-tree pre-flight.
-      await this.commitPartialWork(reason);
-      // Never fail blank: the output tail is the only clue to an unrecognised stop.
-      this.lastError = `claude (${this.activeModel}) exited with code ${code} after ${backoff.length} retries and no model left to fall back to: ${tail(this.turnText)}`;
-      this.setState("error");
-      break;
+    } finally {
+      if (gen === this.runGen) this.looping = false;
     }
-    this.looping = false;
   }
 
   private stateFileProblem(): string | null {
@@ -430,21 +491,27 @@ export class AutonomousManager {
 
   private delay(ms: number): Promise<void> {
     return new Promise((resolve) => {
-      this.delayTimer = setTimeout(resolve, ms);
+      this.delayResolve = resolve;
+      this.delayTimer = setTimeout(() => {
+        this.delayTimer = null;
+        this.delayResolve = null;
+        resolve();
+      }, ms);
     });
   }
 
-  private scheduleResume(): void {
+  private scheduleResume(gen: number): void {
     const ms = Math.max(0, (this.wakeAt ?? Date.now()) - Date.now());
     this.resumeTimer = setTimeout(() => {
-      if (this.stopped) return;
+      this.resumeTimer = null;
+      if (this.stopped || gen !== this.runGen) return;
       this.wakeAt = null;
       this.looping = true;
-      void this.loop();
+      void this.loop(gen);
     }, ms);
   }
 
-  private invokeOnce(resume: boolean, conversationId: string): Promise<{ code: number }> {
+  private invokeOnce(resume: boolean, conversationId: string, gen: number): Promise<{ code: number }> {
     return new Promise((resolve) => {
       const { command, args } = this.config.spawn ?? {
         command: "claude",
@@ -459,28 +526,47 @@ export class AutonomousManager {
           stdio: ["ignore", "pipe", "pipe"],
         });
       } catch (err) {
-        this.pushEvent("spawn-error", { message: (err as Error).message });
+        if (gen === this.runGen) this.pushEvent("spawn-error", { message: (err as Error).message });
         resolve({ code: -1 });
         return;
       }
+      let resolveExit!: () => void;
+      const exitPromise = new Promise<void>((r) => {
+        resolveExit = r;
+      });
       this.child = child;
+      this.activeChildExit = exitPromise;
+
+      let settled = false;
+      const finish = (code: number) => {
+        if (settled) return;
+        settled = true;
+        if (this.child === child) {
+          this.child = null;
+          this.activeChildExit = null;
+        }
+        resolveExit();
+        resolve({ code });
+      };
 
       // Robust newline framing (streamParse / decisions Q3) — no hand-rolled buffer.
-      void parseStream(child.stdout!, (ev) => this.ingest(ev));
+      void parseStream(child.stdout!, (ev) => {
+        if (gen !== this.runGen) return;
+        this.ingest(ev);
+      });
       child.stderr!.on("data", (d) => {
+        if (gen !== this.runGen) return;
         const s = d.toString();
         this.pushEvent("stderr", { text: s });
         this.turnText += " " + s;
       });
 
       child.on("close", (code) => {
-        this.child = null;
-        resolve({ code: code ?? -1 });
+        finish(code ?? -1);
       });
       child.on("error", (err) => {
-        this.pushEvent("spawn-error", { message: (err as Error).message });
-        this.child = null;
-        resolve({ code: -1 });
+        if (gen === this.runGen) this.pushEvent("spawn-error", { message: (err as Error).message });
+        finish(-1);
       });
     });
   }
@@ -517,12 +603,35 @@ export class AutonomousManager {
 
   /** Stop the loop and kill the current invocation's process tree. Session UUID is preserved. */
   stop(): void {
+    this.runGen++;
     this.stopped = true;
     this.looping = false;
-    if (this.delayTimer) clearTimeout(this.delayTimer);
-    if (this.resumeTimer) clearTimeout(this.resumeTimer);
-    if (this.child?.pid) killTree(this.child.pid);
+    if (this.delayTimer) {
+      clearTimeout(this.delayTimer);
+      this.delayTimer = null;
+    }
+    if (this.delayResolve) {
+      const r = this.delayResolve;
+      this.delayResolve = null;
+      r();
+    }
+    if (this.resumeTimer) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
+    const child = this.child;
+    const exitP = this.activeChildExit;
     this.child = null;
+    this.activeChildExit = null;
+    if (child?.pid) {
+      const tkDone = killTree(child.pid, child, 3000);
+      this.pendingStop = exitP
+        ? Promise.race([
+            Promise.all([tkDone, exitP]).then(() => {}),
+            new Promise<void>((r) => setTimeout(r, 3500)),
+          ])
+        : tkDone;
+    }
   }
 
   /** R5 Pause: stop cleanly, session preserved. An in-flight turn hasn't committed, so it's safe. */
