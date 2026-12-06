@@ -200,9 +200,9 @@ app.post("/api/sessions", async (req, reply) => {
   if (body.autoClaude) {
     const flags = body.skipPermissions ? " --dangerously-skip-permissions" : "";
     if (body.worktree) {
-      if (!/^[A-Za-z0-9._-]{1,50}$/.test(body.worktree)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$/.test(body.worktree)) {
         reply.code(400);
-        return { error: "Worktree name may only contain letters, numbers, dots, dashes" };
+        return { error: "Worktree name must start with a letter or number and may only contain letters, numbers, dots, dashes" };
       }
       initialCommand = `claude --worktree ${body.worktree}${flags}`;
     } else {

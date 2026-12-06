@@ -27,13 +27,19 @@ check("missing folder rejected", nope.status === 400);
 const file = await fetch(`${BASE}/api/browse?path=${encodeURIComponent("C:\\cloudflare_projects\\multiclaude\\package.json")}`);
 check("file rejected", file.status === 400);
 
-// bad worktree name rejected
+// bad worktree name rejected (including leading '-' option injection)
 const badWt = await fetch(`${BASE}/api/sessions`, {
   method: "POST",
   headers: { "content-type": "application/json" },
   body: JSON.stringify({ autoClaude: true, worktree: "bad name; rm -rf" }),
 });
 check("bad worktree name rejected", badWt.status === 400);
+const dashWt = await fetch(`${BASE}/api/sessions`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ autoClaude: true, worktree: "--help" }),
+});
+check("leading '-' worktree name rejected", dashWt.status === 400);
 
 // bad clone name rejected
 const badClone = await fetch(`${BASE}/api/github/clone`, {

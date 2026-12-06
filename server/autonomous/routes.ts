@@ -13,6 +13,42 @@ import { writePlanAuthoringPrompt, buildDraftPlanCommand } from "./planAuthoring
 import { listAutonomousRepos } from "./discovery.js";
 import { readAddDirs, writeAddDirs } from "./addDirsStore.js";
 import { readState } from "../stateStore.js";
+import { validateDirPath } from "../launcher.js";
+
+function validateModel(model: unknown): string | null {
+  if (model === undefined || model === null || model === "") return null;
+  if (typeof model !== "string") return "Model name must be a string.";
+  const m = model.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(m)) {
+    return "Model name must start with a letter or number and may only use letters, numbers, dots, dashes, underscores.";
+  }
+  return null;
+}
+
+function validateAddDirs(raw: unknown, requireExisting: boolean): { dirs: string[] } | { error: string } {
+  if (!Array.isArray(raw)) return { dirs: [] };
+  const dirs: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") return { error: "Each additional directory must be a folder path." };
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("-") || trimmed.startsWith("\\\\")) {
+      return { error: `Invalid additional directory: ${trimmed}` };
+    }
+    if (requireExisting) {
+      const resolved = validateDirPath(trimmed);
+      if (!resolved) return { error: `Additional directory isn't a valid local folder: ${trimmed}` };
+      dirs.push(resolved);
+    } else {
+      const resolved = path.resolve(trimmed);
+      if (!/^[A-Za-z]:[\\/]/.test(resolved) || resolved.startsWith("\\\\")) {
+        return { error: `Additional directory must be a local drive path: ${trimmed}` };
+      }
+      dirs.push(resolved);
+    }
+  }
+  return { dirs };
+}
 
 /** Sibling folders of a project dir (its parent's other children) — quick-pick candidates for --add-dir. */
 function siblingDirs(projectDir: string): { name: string; path: string }[] {
@@ -46,12 +82,11 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
       return { error: "Session manager unavailable." };
     }
     const body = (req.body ?? {}) as { projectDir?: string };
-    const projectDir = (body.projectDir ?? "").trim();
-    try {
-      if (!projectDir || !fs.statSync(projectDir).isDirectory()) throw new Error();
-    } catch {
+    const rawDir = (body.projectDir ?? "").trim();
+    const projectDir = validateDirPath(rawDir);
+    if (!projectDir) {
       reply.code(400);
-      return { error: `Project directory doesn't exist: ${projectDir}` };
+      return { error: `Not a valid local project directory: ${rawDir}` };
     }
     const promptPath = writePlanAuthoringPrompt();
     const session = sessions.create({ cwd: projectDir, initialCommand: buildDraftPlanCommand(promptPath) });
@@ -68,23 +103,36 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
       reply.code(400);
       return { error: "Task name is required and must be kebab-case (letters, numbers, dashes)." };
     }
-    const projectDir = (body.projectDir ?? "").trim();
-    if (!projectDir) {
+    const rawDir = (body.projectDir ?? "").trim();
+    if (!rawDir) {
       reply.code(400);
       return { error: "A project directory is required." };
     }
-    try {
-      if (!fs.statSync(projectDir).isDirectory()) throw new Error("not a directory");
-    } catch {
+    const projectDir = validateDirPath(rawDir);
+    if (!projectDir) {
       reply.code(400);
-      return { error: `Project directory doesn't exist: ${projectDir}` };
+      return { error: `Not a valid local project directory: ${rawDir}` };
+    }
+    const modelErr = validateModel(body.model);
+    if (modelErr) {
+      reply.code(400);
+      return { error: modelErr };
+    }
+    const addDirsRes = validateAddDirs(body.addDirs, true);
+    if ("error" in addDirsRes) {
+      reply.code(400);
+      return addDirsRes;
+    }
+    if (body.budgetUsd != null && (typeof body.budgetUsd !== "number" || !Number.isFinite(body.budgetUsd) || body.budgetUsd <= 0)) {
+      reply.code(400);
+      return { error: "Budget cap must be a positive number." };
     }
 
     const record = createTab({
       taskName,
       projectDir,
-      addDirs: Array.isArray(body.addDirs) ? body.addDirs : [],
-      model: body.model,
+      addDirs: addDirsRes.dirs,
+      model: body.model?.trim() || undefined,
       budgetUsd: body.budgetUsd ?? null,
       extraAllowRules: body.extraAllowRules,
     });
@@ -94,28 +142,42 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
   // Pre-flight validation for the new-tab dialog (R6). Gate Launch on canLaunch.
   app.post("/api/autonomous/preflight", async (req, reply) => {
     const body = (req.body ?? {}) as { projectDir?: string; addDirs?: string[] };
-    const projectDir = (body.projectDir ?? "").trim();
-    if (!projectDir) {
+    const rawDir = (body.projectDir ?? "").trim();
+    if (!rawDir) {
       reply.code(400);
       return { error: "A project directory is required." };
     }
-    return runPreflight(projectDir, Array.isArray(body.addDirs) ? body.addDirs : []);
+    const projectDir = validateDirPath(rawDir);
+    if (!projectDir) {
+      reply.code(400);
+      return { error: `Not a valid local project directory: ${rawDir}` };
+    }
+    const addDirsRes = validateAddDirs(body.addDirs, false);
+    if ("error" in addDirsRes) {
+      reply.code(400);
+      return addDirsRes;
+    }
+    return runPreflight(projectDir, addDirsRes.dirs);
   });
 
   // Arm a run (2026-07-20 design): commit the handoff artifacts so clean-tree goes
   // green, push best-effort, and hand back a fresh pre-flight for the dialog.
   app.post("/api/autonomous/arm", async (req, reply) => {
     const body = (req.body ?? {}) as { projectDir?: string; addDirs?: string[] };
-    const projectDir = (body.projectDir ?? "").trim();
-    if (!projectDir) {
+    const rawDir = (body.projectDir ?? "").trim();
+    if (!rawDir) {
       reply.code(400);
       return { error: "A project directory is required." };
     }
-    try {
-      if (!fs.statSync(projectDir).isDirectory()) throw new Error("not a directory");
-    } catch {
+    const projectDir = validateDirPath(rawDir);
+    if (!projectDir) {
       reply.code(400);
-      return { error: `Project directory doesn't exist: ${projectDir}` };
+      return { error: `Not a valid local project directory: ${rawDir}` };
+    }
+    const addDirsRes = validateAddDirs(body.addDirs, false);
+    if ("error" in addDirsRes) {
+      reply.code(400);
+      return addDirsRes;
     }
 
     let result;
@@ -130,8 +192,7 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
       return { error: `Couldn't commit the run files: ${(err as Error).message}` };
     }
 
-    const addDirs = Array.isArray(body.addDirs) ? body.addDirs : [];
-    return { ...result, preflight: await runPreflight(projectDir, addDirs) };
+    return { ...result, preflight: await runPreflight(projectDir, addDirsRes.dirs) };
   });
 
   // Full launch (R7): pre-flight gate → rollback tag + state dir + gitignore + UUID
@@ -143,15 +204,28 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
       reply.code(400);
       return { error: "Task name is required and must be kebab-case (letters, numbers, dashes)." };
     }
-    const projectDir = (body.projectDir ?? "").trim();
-    try {
-      if (!projectDir || !fs.statSync(projectDir).isDirectory()) throw new Error();
-    } catch {
+    const rawDir = (body.projectDir ?? "").trim();
+    const projectDir = validateDirPath(rawDir);
+    if (!projectDir) {
       reply.code(400);
-      return { error: `Project directory doesn't exist: ${projectDir}` };
+      return { error: `Not a valid local project directory: ${rawDir}` };
+    }
+    const modelErr = validateModel(body.model);
+    if (modelErr) {
+      reply.code(400);
+      return { error: modelErr };
+    }
+    const addDirsRes = validateAddDirs(body.addDirs, true);
+    if ("error" in addDirsRes) {
+      reply.code(400);
+      return addDirsRes;
+    }
+    if (body.budgetUsd != null && (typeof body.budgetUsd !== "number" || !Number.isFinite(body.budgetUsd) || body.budgetUsd <= 0)) {
+      reply.code(400);
+      return { error: "Budget cap must be a positive number." };
     }
 
-    const addDirs = Array.isArray(body.addDirs) ? body.addDirs : [];
+    const addDirs = addDirsRes.dirs;
     const pf = await runPreflight(projectDir, addDirs);
     if (!pf.canLaunch) {
       reply.code(400);
@@ -179,7 +253,7 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
       taskName,
       projectDir,
       addDirs,
-      model: body.model,
+      model: body.model?.trim() || undefined,
       budgetUsd: body.budgetUsd ?? null,
       extraAllowRules: body.extraAllowRules,
       sessionId,
@@ -194,12 +268,11 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
   // Scaffold PLAN.md + PROGRESS.md from templates into a target dir (R12).
   app.post("/api/autonomous/scaffold", async (req, reply) => {
     const body = (req.body ?? {}) as { projectDir?: string };
-    const projectDir = (body.projectDir ?? "").trim();
-    try {
-      if (!projectDir || !fs.statSync(projectDir).isDirectory()) throw new Error();
-    } catch {
+    const rawDir = (body.projectDir ?? "").trim();
+    const projectDir = validateDirPath(rawDir);
+    if (!projectDir) {
       reply.code(400);
-      return { error: `Project directory doesn't exist: ${projectDir}` };
+      return { error: `Not a valid local project directory: ${rawDir}` };
     }
     const result = scaffoldProject(projectDir);
     if (result.conflict) {
@@ -210,9 +283,14 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
   });
 
   // Remembered --add-dir grants for a project + its sibling folders (quick-pick candidates).
-  app.get("/api/autonomous/adddirs", async (req) => {
-    const projectDir = ((req.query as { projectDir?: string }).projectDir ?? "").trim();
-    if (!projectDir) return { remembered: [], siblings: [] };
+  app.get("/api/autonomous/adddirs", async (req, reply) => {
+    const rawDir = ((req.query as { projectDir?: string }).projectDir ?? "").trim();
+    if (!rawDir) return { remembered: [], siblings: [] };
+    const projectDir = validateDirPath(rawDir);
+    if (!projectDir) {
+      reply.code(400);
+      return { error: `Not a valid local project directory: ${rawDir}` };
+    }
     return { remembered: readAddDirs(projectDir), siblings: siblingDirs(projectDir) };
   });
 

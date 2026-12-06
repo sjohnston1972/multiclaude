@@ -60,6 +60,29 @@ check("missing taskName → 400 + error", bad1.statusCode === 400 && typeof bad1
 const bad2 = await app.inject({ method: "POST", url: "/api/autonomous", payload: { taskName: "x", projectDir: path.join(dir, "nope") } });
 check("bad projectDir → 400 + error", bad2.statusCode === 400 && typeof bad2.json().error === "string");
 
+// B11: UNC paths rejected across autonomous endpoints, leading '-' rejected in model/addDirs
+for (const [method, url, payload] of [
+  ["POST", "/api/autonomous", { taskName: "unc-task", projectDir: "\\\\evil\\share" }],
+  ["POST", "/api/autonomous/preflight", { projectDir: "\\\\evil\\share" }],
+  ["POST", "/api/autonomous/arm", { projectDir: "\\\\evil\\share" }],
+  ["POST", "/api/autonomous/launch", { taskName: "unc-task", projectDir: "\\\\evil\\share" }],
+  ["POST", "/api/autonomous/scaffold", { projectDir: "\\\\evil\\share" }],
+] as const) {
+  const r = await app.inject({ method, url, payload });
+  check(`${url} rejects UNC path → 400`, r.statusCode === 400, String(r.statusCode));
+}
+const uncAdd = await app.inject({ url: `/api/autonomous/adddirs?projectDir=${encodeURIComponent("\\\\evil\\share")}` });
+check("/api/autonomous/adddirs rejects UNC path → 400", uncAdd.statusCode === 400, String(uncAdd.statusCode));
+
+const dashModel = await app.inject({ method: "POST", url: "/api/autonomous", payload: { taskName: "opt-task", projectDir: dir, model: "--dangerously-skip-permissions" } });
+check("leading '-' model rejected → 400", dashModel.statusCode === 400, String(dashModel.statusCode));
+
+const dashAddDir = await app.inject({ method: "POST", url: "/api/autonomous", payload: { taskName: "opt-task", projectDir: dir, addDirs: ["-p"] } });
+check("leading '-' addDir rejected → 400", dashAddDir.statusCode === 400, String(dashAddDir.statusCode));
+
+const uncAddDir = await app.inject({ method: "POST", url: "/api/autonomous/preflight", payload: { projectDir: dir, addDirs: ["\\\\evil\\share"] } });
+check("UNC addDir in preflight rejected → 400", uncAddDir.statusCode === 400, String(uncAddDir.statusCode));
+
 __resetForTests();
 await app.close();
 // Best-effort temp cleanup — a just-killed child can briefly hold the cwd on Windows.

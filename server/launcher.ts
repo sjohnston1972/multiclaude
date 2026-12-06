@@ -113,7 +113,8 @@ export async function resolveCloneDestination(root: string, owner: string, repo:
 }
 
 /** Folder paths must be plain absolute drive paths — no UNC, no traversal tricks. */
-function validateDirPath(input: string): string | null {
+export function validateDirPath(input: string): string | null {
+  if (!input || input.trim().startsWith("\\\\")) return null;
   const resolved = path.resolve(input);
   if (!/^[A-Za-z]:[\\/]/.test(resolved)) return null; // must be C:\... style
   if (resolved.startsWith("\\\\")) return null; // no UNC shares
@@ -291,9 +292,9 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
       return { error: "That folder can't be published" };
     }
     const name = (body.name ?? "").trim();
-    if (!/^[A-Za-z0-9._-]{1,100}$/.test(name)) {
+    if (!isValidRepoComponent(name)) {
       reply.code(400);
-      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores" };
+      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores (and cannot start with '-' or be '.' / '..')" };
     }
     if (body.visibility !== "public" && body.visibility !== "private") {
       reply.code(400);
@@ -397,15 +398,19 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
       description?: string;
     };
     const name = (body.name ?? "").trim();
-    if (!/^[A-Za-z0-9._-]{1,100}$/.test(name)) {
+    if (!isValidRepoComponent(name)) {
       reply.code(400);
-      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores" };
+      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores (and cannot start with '-' or be '.' / '..')" };
     }
     if (body.visibility !== "public" && body.visibility !== "private") {
       reply.code(400);
       return { error: "Choose whether the repo is public or private" };
     }
     const target = path.join(workspaceRoot, name);
+    if (!staysInside(workspaceRoot, target)) {
+      reply.code(400);
+      return { error: "Repository path escapes the workspace folder" };
+    }
     if (fs.existsSync(target)) {
       reply.code(409);
       return { error: `A folder named "${name}" already exists in your workspace` };

@@ -56,6 +56,10 @@ const noVis = await post("/api/github/create", { name: "some-repo" });
 check("create-repo requires visibility", noVis.status === 400, `status ${noVis.status}`);
 const badName = await post("/api/github/create", { name: "bad name;rm", visibility: "private" });
 check("create-repo rejects bad name", badName.status === 400);
+const dashRepo = await post("/api/github/create", { name: "--template=evil", visibility: "private" });
+check("create-repo rejects leading '-' name", dashRepo.status === 400);
+const dotRepo = await post("/api/github/create", { name: "..", visibility: "private" });
+check("create-repo rejects '..' name", dotRepo.status === 400);
 // existing workspace folder → 409 (multiclaude repo dir won't exist in workspace, so use a name that does)
 const wsRoot = process.env.MULTICLAUDE_WORKSPACES ?? path.join(os.homedir(), "multiclaude-workspaces");
 fs.mkdirSync(path.join(wsRoot, "mc-exists-test"), { recursive: true });
