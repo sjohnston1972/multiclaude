@@ -9,8 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerAutonomousRoutes } from "../server/autonomous/routes.js";
-import { __setSpawnOverride, __resetForTests, loadPersisted } from "../server/autonomous/registry.js";
-import { buildClaudeArgs } from "../server/autonomous/manager.js";
+import { __setSpawnOverride, __resetForTests, loadPersisted, getManager } from "../server/autonomous/registry.js";
+import { buildClaudeArgs, attachAutonomousViewer } from "../server/autonomous/manager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const stub = path.join(__dirname, "_stub", "fake-claude.mjs");
@@ -75,7 +75,31 @@ const relaunched = res.json();
 check("relaunch → 200", res.statusCode === 200, String(res.statusCode));
 check("relaunched into a live state", relaunched.state === "running" || relaunched.state === "done", relaunched.state);
 check("relaunch reused the pinned UUID", relaunched.sessionId === persistedUuid, relaunched.sessionId);
+check("relaunch preserves accumulated costUsd", relaunched.costUsd >= 0.5, String(relaunched.costUsd));
 check("relaunch of unknown tab → 404", (await app.inject({ method: "POST", url: "/api/autonomous/nope/relaunch" })).statusCode === 404);
+
+// Pause the running manager so it's in a resting state, attach a fake viewer to it,
+// then relaunch — the old manager's viewer must be closed so it reconnects cleanly.
+await app.inject({ method: "POST", url: "/api/autonomous/tab-abc/pause" });
+const oldMgr = getManager("tab-abc");
+let viewerClosed = false;
+if (oldMgr) {
+  attachAutonomousViewer(
+    {
+      readyState: 1,
+      send() {},
+      on() {},
+      close() {
+        viewerClosed = true;
+      },
+    },
+    oldMgr
+  );
+}
+const res2 = await app.inject({ method: "POST", url: "/api/autonomous/tab-abc/relaunch" });
+check("relaunch over finished manager → 200", res2.statusCode === 200, String(res2.statusCode));
+check("relaunch closes stale viewers on replaced manager", viewerClosed);
+check("second relaunch still keeps accumulated costUsd", res2.json().costUsd >= 0.5, String(res2.json().costUsd));
 
 __resetForTests();
 await app.close();

@@ -72,6 +72,8 @@ export interface AutonomousConfig {
   budgetUsd?: number;
   /** Free-text extra Bash allow-rules appended to the default scoped set (R1). */
   extraAllowRules?: string;
+  /** Seed accumulated USD cost when relaunching a persisted run (so cost doesn't reset to $0). */
+  initialCostUsd?: number;
   /** Test seam: run this command+args verbatim instead of the real `claude` invocation. */
   spawn?: { command: string; args: string[] };
 }

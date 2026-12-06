@@ -71,5 +71,8 @@ export function writePlanAuthoringPrompt(): string {
  * read/write while brainstorming their own repo.
  */
 export function buildDraftPlanCommand(promptPath: string): string {
-  return `claude --append-system-prompt-file "${promptPath}" --dangerously-skip-permissions`;
+  // PowerShell single-quoted strings are strictly literal (no $var / $(subexpr) / ` expansion);
+  // the only character needing escaping inside single quotes is ' -> ''.
+  const safe = promptPath.replace(/[\r\n]/g, "").replace(/'/g, "''");
+  return `claude --append-system-prompt-file '${safe}' --dangerously-skip-permissions`;
 }

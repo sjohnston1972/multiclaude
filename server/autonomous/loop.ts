@@ -41,22 +41,35 @@ export function tail(text: string, n = 400): string {
 export const RESET_FALLBACK_MS = 60 * 60 * 1000;
 
 /**
- * Best-effort reset-time parse from a usage-limit message. Tries an explicit ISO
- * 8601 timestamp, then a bare clock time ("3pm", "4:30pm"); otherwise falls back
- * to now + 1h. We never *bank* on a parse — an unparseable message yields the
- * safe fallback, not a guess (decisions: don't guess when unsure).
+ * Best-effort reset-time parse from a usage-limit message. When a usage-limit
+ * phrase is present, slices from its last occurrence so earlier timestamps/times
+ * can't mislead the parser. Prefers an explicit `resets ...` phrase before
+ * falling back to a bare ISO 8601 timestamp or clock time ("3pm", "4:30pm");
+ * otherwise falls back to now + 1h.
  */
 export function parseResetTime(text: string, now: number): number {
-  const iso = text.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?/);
-  if (iso) {
-    const t = Date.parse(iso[0]);
+  let scope = text;
+  const limitGlobal = new RegExp(LIMIT_RE.source, "gi");
+  let lastIdx = -1;
+  let lm: RegExpExecArray | null;
+  while ((lm = limitGlobal.exec(text)) !== null) lastIdx = lm.index;
+  if (lastIdx !== -1) scope = text.slice(lastIdx, lastIdx + 300);
+
+  const isoRe = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/;
+  const resetsIso = scope.match(new RegExp(`resets?\\b[^.\\n]*?(${isoRe.source})`, "i"));
+  const isoStr = resetsIso?.[1] ?? scope.match(isoRe)?.[0];
+  if (isoStr) {
+    const t = Date.parse(isoStr);
     if (!Number.isNaN(t) && t > now) return t;
   }
-  const clock = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
-  if (clock) {
-    let h = Number(clock[1]) % 12;
-    if (/pm/i.test(clock[3])) h += 12;
-    const m = clock[2] ? Number(clock[2]) : 0;
+
+  const clockMatch =
+    scope.match(/resets?\b[^.\n]*?\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) ??
+    scope.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+  if (clockMatch) {
+    let h = Number(clockMatch[1]) % 12;
+    if (/pm/i.test(clockMatch[3])) h += 12;
+    const m = clockMatch[2] ? Number(clockMatch[2]) : 0;
     const d = new Date(now);
     d.setHours(h, m, 0, 0);
     let t = d.getTime();

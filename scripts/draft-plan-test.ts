@@ -18,7 +18,17 @@ const check = (name: string, cond: boolean, extra = "") => {
 };
 
 // --- pure builder + prompt content ------------------------------------------
-check("command runs primed interactive claude (no permission pestering)", buildDraftPlanCommand("C:\\x\\p.md") === 'claude --append-system-prompt-file "C:\\x\\p.md" --dangerously-skip-permissions');
+check("command runs primed interactive claude (no permission pestering)", buildDraftPlanCommand("C:\\x\\p.md") === "claude --append-system-prompt-file 'C:\\x\\p.md' --dangerously-skip-permissions");
+check(
+  "B12: single-quotes prevent PowerShell $() and backtick expansion and double single quotes",
+  buildDraftPlanCommand("C:\\Users\\O'Brien\\$(calc)\\`n\\p.md") ===
+    "claude --append-system-prompt-file 'C:\\Users\\O''Brien\\$(calc)\\`n\\p.md' --dangerously-skip-permissions",
+  buildDraftPlanCommand("C:\\Users\\O'Brien\\$(calc)\\`n\\p.md")
+);
+check(
+  "B12: strips CR/LF to prevent command splitting",
+  !buildDraftPlanCommand("C:\\x\\a\r\nb.md").includes("\n") && !buildDraftPlanCommand("C:\\x\\a\r\nb.md").includes("\r")
+);
 check("prompt says AUTHOR, not execute", /AUTHORING the plan/.test(PLAN_AUTHORING_PROMPT) && /NOT executing/i.test(PLAN_AUTHORING_PROMPT));
 check("prompt insists on an executable verify per step", /EXECUTABLE verify/.test(PLAN_AUTHORING_PROMPT));
 check("prompt requires a STOP boundary", /STOP boundary/.test(PLAN_AUTHORING_PROMPT));

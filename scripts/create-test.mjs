@@ -28,8 +28,8 @@ check("mkdir rejects duplicate", dup.status === 409);
 // --- mkdir rejects traversal / bad names
 const bad1 = await post("/api/mkdir", { parent, name: "..\\escape" });
 check("mkdir rejects traversal name", bad1.status === 400);
-const bad2 = await post("/api/mkdir", { parent, name: "bad/slash" });
-check("mkdir rejects slash name", bad2.status === 400);
+const bad2 = await post("/api/mkdir", { parent, name: "nested/../../escape" });
+check("mkdir rejects .. inside a nested name", bad2.status === 400);
 const bad3 = await post("/api/mkdir", { parent: "\\\\unc\\share", name: "x" });
 check("mkdir rejects UNC parent", bad3.status === 400);
 
@@ -56,6 +56,10 @@ const noVis = await post("/api/github/create", { name: "some-repo" });
 check("create-repo requires visibility", noVis.status === 400, `status ${noVis.status}`);
 const badName = await post("/api/github/create", { name: "bad name;rm", visibility: "private" });
 check("create-repo rejects bad name", badName.status === 400);
+const dashRepo = await post("/api/github/create", { name: "--template=evil", visibility: "private" });
+check("create-repo rejects leading '-' name", dashRepo.status === 400);
+const dotRepo = await post("/api/github/create", { name: "..", visibility: "private" });
+check("create-repo rejects '..' name", dotRepo.status === 400);
 // existing workspace folder → 409 (multiclaude repo dir won't exist in workspace, so use a name that does)
 const wsRoot = process.env.MULTICLAUDE_WORKSPACES ?? path.join(os.homedir(), "multiclaude-workspaces");
 fs.mkdirSync(path.join(wsRoot, "mc-exists-test"), { recursive: true });

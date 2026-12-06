@@ -23,35 +23,54 @@ function stepNumber(currentStep: string | null): number | null {
 export default function AutonomousSidePane({
   tabId,
   currentStep,
+  stopped = false,
 }: {
   tabId: string;
   currentStep: string | null;
+  stopped?: boolean;
 }) {
   const [files, setFiles] = useState<Files | null>(null);
   const [view, setView] = useState<"progress" | "plan">("progress");
+  const [gone, setGone] = useState(false);
 
   useEffect(() => {
+    setGone(false);
+  }, [tabId]);
+
+  useEffect(() => {
+    if (stopped || gone) return;
     let alive = true;
+    let t: ReturnType<typeof setInterval> | null = null;
     const load = async () => {
       try {
         const res = await fetch(`/api/autonomous/${encodeURIComponent(tabId)}/files`);
+        if (res.status === 404) {
+          if (t) clearInterval(t);
+          if (alive) setGone(true);
+          return;
+        }
         if (res.ok && alive) setFiles(await res.json());
       } catch {
         /* server briefly unreachable — next poll retries */
       }
     };
     void load();
-    const t = setInterval(load, 2000);
+    t = setInterval(load, 2000);
     return () => {
       alive = false;
-      clearInterval(t);
+      if (t) clearInterval(t);
     };
-  }, [tabId]);
+  }, [tabId, stopped, gone]);
 
   const n = stepNumber(currentStep);
 
   return (
     <div className="flex w-96 shrink-0 flex-col border-l border-neutral-800 bg-neutral-900 text-xs">
+      {(stopped || gone) && (
+        <div className="border-b border-neutral-800 bg-neutral-800/60 px-3 py-1.5 text-neutral-400">
+          This run is no longer active — file polling stopped.
+        </div>
+      )}
       {files?.blockersPresent && (
         <button
           onClick={() => setView("progress")}

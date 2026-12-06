@@ -18,11 +18,104 @@ const execFileAsync = promisify(execFile);
 export const workspaceRoot =
   process.env.MULTICLAUDE_WORKSPACES ?? path.join(os.homedir(), "multiclaude-workspaces");
 
+const DEFAULT_GITIGNORE =
+  [".env", ".env.*", "node_modules/", "dist/", "*.log", "*.pem", "*.key", "id_rsa*"].join("\n") + "\n";
+
+const SECRET_FILE_PATTERNS: RegExp[] = [
+  /^\.env/i,
+  /\.pem$/i,
+  /\.key$/i,
+  /^id_rsa/i,
+  /^credentials.*\.json$/i,
+  /\.pfx$/i,
+];
+
+/** Return any repo-relative paths whose filename matches a common secret/credential pattern. */
+export function findSecretFiles(relPaths: string[]): string[] {
+  return relPaths.filter((p) => {
+    const base = path.posix.basename(p.replace(/\\/g, "/"));
+    return SECRET_FILE_PATTERNS.some((re) => re.test(base));
+  });
+}
+
+/** Repo/owner name component: safe characters, never "." or "..", never leading "-". */
+export function isValidRepoComponent(s: string): boolean {
+  return /^[A-Za-z0-9._-]{1,100}$/.test(s) && s !== "." && s !== ".." && !s.startsWith("-");
+}
+
+/** Extract lowercased `owner/repo` from a GitHub HTTPS/SSH/SCP remote URL, or null if unrecognised. */
+export function parseRemoteOwnerRepo(remoteUrl: string): string | null {
+  const u = remoteUrl.trim().replace(/\/+$/, "").replace(/\.git$/i, "");
+  const scp = u.match(/^[^@/\s]+@[^:/\s]+:([^/\s]+\/[^/\s]+)$/);
+  if (scp) return scp[1].toLowerCase();
+  try {
+    const parsed = new URL(u);
+    const parts = parsed.pathname.replace(/^\/+/, "").split("/");
+    if (parts.length === 2 && parts[0] && parts[1]) {
+      return `${parts[0]}/${parts[1]}`.toLowerCase();
+    }
+  } catch {
+    /* not a URL */
+  }
+  return null;
+}
+
+export async function folderMatchesRepo(dir: string, owner: string, repo: string): Promise<boolean> {
+  if (!fs.existsSync(dir)) return false;
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", dir, "remote", "get-url", "origin"], {
+      timeout: 3000,
+      windowsHide: true,
+    });
+    return parseRemoteOwnerRepo(stdout) === `${owner}/${repo}`.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export type ClonePlan =
+  | { existing: true; path: string }
+  | { existing: false; path: string }
+  | { conflict: string };
+
+function staysInside(root: string, target: string): boolean {
+  const rr = path.resolve(root);
+  const rrWithSep = rr.endsWith(path.sep) ? rr : rr + path.sep;
+  const rt = path.resolve(target);
+  return rt.startsWith(rrWithSep);
+}
+
+/**
+ * Determine whether `owner/repo` is already cloned in `root` (matching its
+ * `origin` remote), or where it should be cloned (`<repo>`, falling back to
+ * `<repo>-<owner>` when `<repo>` belongs to something else).
+ */
+export async function resolveCloneDestination(root: string, owner: string, repo: string): Promise<ClonePlan> {
+  const primary = path.join(root, repo);
+  const qualified = path.join(root, `${repo}-${owner}`);
+  if (!staysInside(root, primary) || !staysInside(root, qualified)) {
+    return { conflict: "Repository path escapes the workspace folder." };
+  }
+  if (fs.existsSync(primary)) {
+    if (await folderMatchesRepo(primary, owner, repo)) return { existing: true, path: primary };
+    if (fs.existsSync(qualified)) {
+      if (await folderMatchesRepo(qualified, owner, repo)) return { existing: true, path: qualified };
+      return {
+        conflict: `Both "${repo}" and "${repo}-${owner}" already exist in your workspace for something else.`,
+      };
+    }
+    return { existing: false, path: qualified };
+  }
+  if (fs.existsSync(qualified) && (await folderMatchesRepo(qualified, owner, repo))) {
+    return { existing: true, path: qualified };
+  }
+  return { existing: false, path: primary };
+}
+
 /** Folder paths must be plain absolute drive paths — no UNC, no traversal tricks. */
 export function validateDirPath(input: unknown, { requireAbsolute = false } = {}): string | null {
-  if (typeof input !== "string" || (requireAbsolute && !/^[A-Za-z]:[\\/]/.test(input))) {
-    return null;
-  }
+  if (typeof input !== "string" || !input || input.trim().startsWith("\\\\")) return null; // no UNC
+  if (requireAbsolute && !/^[A-Za-z]:[\\/]/.test(input)) return null;
   const resolved = path.resolve(input);
   if (!/^[A-Za-z]:[\\/]/.test(resolved)) return null; // must be C:\... style
   if (resolved.startsWith("\\\\")) return null; // no UNC shares
@@ -200,9 +293,9 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
       return { error: "That folder can't be published" };
     }
     const name = (body.name ?? "").trim();
-    if (!/^[A-Za-z0-9._-]{1,100}$/.test(name)) {
+    if (!isValidRepoComponent(name)) {
       reply.code(400);
-      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores" };
+      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores (and cannot start with '-' or be '.' / '..')" };
     }
     if (body.visibility !== "public" && body.visibility !== "private") {
       reply.code(400);
@@ -225,10 +318,37 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
         hasCommit = false;
       }
       if (!hasCommit) {
+        const giPath = path.join(dir, ".gitignore");
+        if (!fs.existsSync(giPath)) fs.writeFileSync(giPath, DEFAULT_GITIGNORE);
         const readme = path.join(dir, "README.md");
         if (!fs.existsSync(readme)) fs.writeFileSync(readme, `# ${name}\n`);
+
+        const { stdout: candidateOut } = await run("git", [
+          "ls-files",
+          "-z",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+        ]);
+        const secrets = findSecretFiles(candidateOut.split("\0").filter(Boolean));
+        if (secrets.length > 0) {
+          reply.code(400);
+          return {
+            error: `Refusing to publish — these files look like secrets and would be committed: ${secrets.join(", ")}. Remove them or add them to .gitignore first.`,
+          };
+        }
+
         await run("git", ["add", "-A"]);
         await run("git", ["commit", "-m", "Initial commit"]);
+      } else {
+        const { stdout: trackedOut } = await run("git", ["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+        const secrets = findSecretFiles(trackedOut.split("\0").filter(Boolean));
+        if (secrets.length > 0) {
+          reply.code(400);
+          return {
+            error: `Refusing to publish — these tracked files look like secrets and would be pushed: ${secrets.join(", ")}. Remove them from git history first.`,
+          };
+        }
       }
       // 3. Create the GitHub repo from this folder and push.
       const { stdout } = await run(
@@ -279,15 +399,19 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
       description?: string;
     };
     const name = (body.name ?? "").trim();
-    if (!/^[A-Za-z0-9._-]{1,100}$/.test(name)) {
+    if (!isValidRepoComponent(name)) {
       reply.code(400);
-      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores" };
+      return { error: "Repo name may only use letters, numbers, dots, dashes, underscores (and cannot start with '-' or be '.' / '..')" };
     }
     if (body.visibility !== "public" && body.visibility !== "private") {
       reply.code(400);
       return { error: "Choose whether the repo is public or private" };
     }
     const target = path.join(workspaceRoot, name);
+    if (!staysInside(workspaceRoot, target)) {
+      reply.code(400);
+      return { error: "Repository path escapes the workspace folder" };
+    }
     if (fs.existsSync(target)) {
       reply.code(409);
       return { error: `A folder named "${name}" already exists in your workspace` };
@@ -356,14 +480,19 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
         owner: { login: string };
         updatedAt: string;
       }[];
-      return {
-        repos: raw.map((r) => ({
-          name: r.name,
-          nameWithOwner: `${r.owner.login}/${r.name}`,
-          updatedAt: r.updatedAt,
-          cloned: fs.existsSync(path.join(workspaceRoot, r.name)),
-        })),
-      };
+      const repos = await Promise.all(
+        raw.map(async (r) => {
+          const valid = isValidRepoComponent(r.owner.login) && isValidRepoComponent(r.name);
+          const plan = valid ? await resolveCloneDestination(workspaceRoot, r.owner.login, r.name) : null;
+          return {
+            name: r.name,
+            nameWithOwner: `${r.owner.login}/${r.name}`,
+            updatedAt: r.updatedAt,
+            cloned: !!plan && "existing" in plan && plan.existing,
+          };
+        })
+      );
+      return { repos };
     } catch (err) {
       const e = err as NodeJS.ErrnoException & { stderr?: string };
       reply.code(400);
@@ -385,17 +514,22 @@ export function registerLauncherRoutes(app: FastifyInstance): void {
   // ------------------------------------------------------------ github clone
   app.post("/api/github/clone", async (req, reply) => {
     const body = (req.body ?? {}) as { nameWithOwner?: string };
-    const nameWithOwner = body.nameWithOwner ?? "";
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(nameWithOwner)) {
+    const nameWithOwner = (body.nameWithOwner ?? "").trim();
+    const parts = nameWithOwner.split("/");
+    if (parts.length !== 2 || !isValidRepoComponent(parts[0]) || !isValidRepoComponent(parts[1])) {
       reply.code(400);
       return { error: "Invalid repository name" };
     }
-    const repoName = nameWithOwner.split("/")[1];
-    const target = path.join(workspaceRoot, repoName);
-
-    if (fs.existsSync(target)) {
-      return { path: target, existing: true };
+    const [owner, repoName] = parts;
+    const plan = await resolveCloneDestination(workspaceRoot, owner, repoName);
+    if ("conflict" in plan) {
+      reply.code(409);
+      return { error: plan.conflict };
     }
+    if (plan.existing) {
+      return { path: plan.path, existing: true };
+    }
+    const target = plan.path;
 
     fs.mkdirSync(workspaceRoot, { recursive: true });
     try {

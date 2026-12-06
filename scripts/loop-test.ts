@@ -58,6 +58,12 @@ check(
   parseResetTime("resets at 2026-07-13T15:30:00Z now", now) === Date.UTC(2026, 6, 13, 15, 30, 0)
 );
 check("parseResetTime falls back to +1h when unparseable", parseResetTime("no time here", now) === now + 3600_000);
+{
+  const localNow = new Date(2026, 6, 15, 16, 28, 0).getTime();
+  const expected = new Date(2026, 6, 15, 17, 50, 0).getTime();
+  const parsed = parseResetTime("Started at 9am. You've hit your session limit · resets 5:50pm", localNow);
+  check("parseResetTime ignores earlier clock times before the limit message", parsed === expected, `${new Date(parsed).toLocaleTimeString()} vs ${new Date(expected).toLocaleTimeString()}`);
+}
 check("hasBlockers false on empty template section", !hasBlockers("## Blockers\n\n<!-- write here -->\n"));
 check("hasBlockers false on '- (none)' placeholder", !hasBlockers("## Blockers\n\n- (none)\n"));
 check("hasBlockers false on 'None.' placeholder", !hasBlockers("## Blockers\nNone.\n"));
@@ -230,6 +236,16 @@ check("hasBlockers true on a real 'no'-starting blocker", hasBlockers("## Blocke
   check("(h) legacy: both turns share the run UUID", new Set(ids).size === 1 && ids[0] === mgr.sessionId, JSON.stringify(ids));
   check("(h) legacy: turn 1 does not resume", (begins[0]?.payload as any)?.resumed === false, JSON.stringify(begins[0]?.payload));
   check("(h) legacy: turn 2 resumes", (begins[1]?.payload as any)?.resumed === true, JSON.stringify(begins[1]?.payload));
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// --- (i) assistant prose quoting a usage limit must NOT trigger sleeping -----
+{
+  const dir = seedRepo();
+  const mgr = await run(dir, "prose-limit", "sonnet");
+  check("(i) assistant prose quoting limit → error, not sleeping", mgr.getState() === "error", mgr.getState());
+  check("(i) no usage-limit event emitted", mgr.getEvents().every((e) => e.kind !== "usage-limit"));
+  mgr.stop();
   fs.rmSync(dir, { recursive: true, force: true });
 }
 

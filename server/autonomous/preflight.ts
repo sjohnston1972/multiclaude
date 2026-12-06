@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { scanPlanForPaths, type PathScanRow } from "./pathScan.js";
 import { claudeMdPath, DISCIPLINE_HEADING } from "./discipline.js";
 import { classifyTree, type TreeClassification } from "./arming.js";
+import { resolveClaudeBin } from "./claudeBin.js";
 
 const execFileA = promisify(execFile);
 
@@ -147,12 +148,22 @@ export async function runPreflight(projectDir: string, addDirs: string[] = []): 
     checks.push({ id: "discipline", label: "Autonomous run discipline installed", level: "warn", detail: "no CLAUDE.md yet — multiclaude can create it" });
   }
 
-  // 7. claude CLI on PATH
-  try {
-    const { stdout } = await execFileA("claude", ["--version"], { timeout: 10000, windowsHide: true });
-    checks.push({ id: "claude-cli", label: "claude CLI available", level: "ok", detail: stdout.trim() });
-  } catch {
-    checks.push({ id: "claude-cli", label: "claude CLI available", level: "fail", detail: "`claude` isn't on PATH" });
+  // 7. claude CLI on PATH (resolved identically to AutonomousManager spawn)
+  const claude = resolveClaudeBin();
+  if (!claude.ok) {
+    checks.push({ id: "claude-cli", label: "claude CLI available", level: "fail", detail: claude.message });
+  } else {
+    try {
+      const { stdout } = await execFileA(claude.command, ["--version"], { timeout: 10000, windowsHide: true });
+      checks.push({ id: "claude-cli", label: "claude CLI available", level: "ok", detail: stdout.trim() });
+    } catch (err) {
+      checks.push({
+        id: "claude-cli",
+        label: "claude CLI available",
+        level: "fail",
+        detail: `Found ${claude.command}, but running --version failed: ${(err as Error).message}`,
+      });
+    }
   }
 
   return {

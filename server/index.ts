@@ -11,7 +11,7 @@ import { registerLauncherRoutes, validateDirPath } from "./launcher.js";
 import { pruneOldImages, registerImageRoutes } from "./images.js";
 import { registerAutonomousRoutes } from "./autonomous/routes.js";
 import { attachAutonomousViewer } from "./autonomous/manager.js";
-import { getManager, getTab, loadPersisted } from "./autonomous/registry.js";
+import { getManager, getTab, loadPersisted, shutdownAutonomous } from "./autonomous/registry.js";
 import { autonomousStatus } from "./autonomous/discovery.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -195,9 +195,9 @@ app.post("/api/sessions", async (req, reply) => {
   if (body.autoClaude) {
     const flags = body.skipPermissions ? " --dangerously-skip-permissions" : "";
     if (body.worktree) {
-      if (!/^[A-Za-z0-9._-]{1,50}$/.test(body.worktree)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$/.test(body.worktree)) {
         reply.code(400);
-        return { error: "Worktree name may only contain letters, numbers, dots, dashes" };
+        return { error: "Worktree name must start with a letter or number and may only contain letters, numbers, dots, dashes" };
       }
       initialCommand = `claude --worktree ${body.worktree}${flags}`;
     } else {
@@ -490,6 +490,7 @@ function shutdown() {
   console.log("\nshutting down — killing sessions...");
   sessions.flushManifest(); // persist the current sessions so they can be restored
   sessions.killAll();
+  shutdownAutonomous();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
