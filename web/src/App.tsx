@@ -292,12 +292,21 @@ export default function App() {
     async (count: 1 | 2 | 4 | 9) => {
       if (!model) return;
       try {
-        const tabs: IJsonTabNode[] = collectTerminalTabs().map((t) => ({
-          type: "tab",
-          name: t.getName(),
-          component: "terminal",
-          config: t.getConfig(),
-        }));
+        const tabs: IJsonTabNode[] = [];
+        model.visitNodes((n) => {
+          if (n.getType() === "tab") {
+            const t = n as TabNode;
+            const comp = t.getComponent();
+            if (comp === "terminal" || comp === "autonomous") {
+              tabs.push({
+                type: "tab",
+                name: t.getName(),
+                component: comp,
+                config: t.getConfig(),
+              });
+            }
+          }
+        });
         while (tabs.length < count) {
           const s = await api<SessionInfo>("/api/sessions", { method: "POST", body: {} });
           tabs.push(tabJson(s));
@@ -334,7 +343,7 @@ export default function App() {
         setError((e as Error).message);
       }
     },
-    [model, collectTerminalTabs, persistLayout]
+    [model, persistLayout]
   );
 
   // ------------------------------------------------------------ session list
