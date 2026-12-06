@@ -1,10 +1,14 @@
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { AutonomousManager } from "./manager.js";
+import { withCheckoutLock } from "./gitLock.js";
 import { readRecords, writeRecords } from "./store.js";
 import type { AutonomousRecord } from "./types.js";
+
+const execFileA = promisify(execFile);
 
 /**
  * The live registry of autonomous tabs: the managers (owning the claude
@@ -199,32 +203,114 @@ export function resumeTab(id: string): AutonomousRecord | undefined {
   return dto(id);
 }
 
-/** R5 Kill — hard stop; mark inconsistent. */
-export function killTab(id: string): AutonomousRecord | undefined {
+/** R5 Kill — hard stop; await child exit + WIP salvage before returning. */
+export async function killTab(id: string): Promise<AutonomousRecord | undefined> {
   const m = managers.get(id);
   if (!m) return undefined;
-  m.kill();
+  await m.kill();
   persist();
   return dto(id);
 }
 
+export interface RollbackPreview {
+  branch: string;
+  launchTag: string;
+  command: string;
+  commits: { sha: string; subject: string }[];
+  uncommitted: string[];
+}
+
 /**
- * R5 Rollback — `git reset --hard <launch-tag>` + `git clean -fd` to drop untracked
- * run artifacts (safe: pre-flight guaranteed a clean tree at launch), then remove
- * the state dir and forget the tab. Returns the exact command run for the UI.
+ * Inspect what Rollback would discard — current branch, commits since the launch
+ * tag, and uncommitted/untracked files — so the user can review before resetting.
  */
-export function rollbackTab(id: string): { ok: true; command: string } | { error: string } {
+export async function previewRollback(id: string): Promise<RollbackPreview | { error: string }> {
   const record = records.get(id);
   if (!record) return { error: "No such autonomous tab." };
   if (!record.launchTag) return { error: "No launch tag recorded — nothing to roll back to." };
-  managers.get(id)?.stop();
-  const command = `git reset --hard ${record.launchTag} && git clean -fd`;
-  try {
-    execFileSync("git", ["-C", record.projectDir, "reset", "--hard", record.launchTag], { stdio: "pipe", windowsHide: true });
-    execFileSync("git", ["-C", record.projectDir, "clean", "-fd"], { stdio: "pipe", windowsHide: true });
-  } catch (err) {
-    return { error: `Rollback failed: ${(err as Error).message}` };
-  }
+  const launchTag = record.launchTag;
+  const cwd = record.projectDir;
+  const command = `git reset --hard ${launchTag} && git clean -fd`;
+
+  return withCheckoutLock(cwd, async () => {
+    try {
+      await execFileA("git", ["-C", cwd, "rev-parse", "--verify", "--quiet", `refs/tags/${launchTag}`], {
+        windowsHide: true,
+        timeout: 10_000,
+      });
+    } catch {
+      return { error: `Launch tag "${launchTag}" no longer exists in this repository.` };
+    }
+
+    let branch = "HEAD";
+    try {
+      const { stdout } = await execFileA("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], {
+        windowsHide: true,
+        timeout: 10_000,
+      });
+      if (stdout.trim()) branch = stdout.trim();
+    } catch {
+      /* detached or empty */
+    }
+
+    let commits: { sha: string; subject: string }[] = [];
+    try {
+      const { stdout } = await execFileA("git", ["-C", cwd, "log", `${launchTag}..HEAD`, "--format=%h%x09%s"], {
+        windowsHide: true,
+        timeout: 10_000,
+      });
+      commits = stdout
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0)
+        .map((line) => {
+          const tab = line.indexOf("\t");
+          return tab === -1
+            ? { sha: line.trim(), subject: "" }
+            : { sha: line.slice(0, tab), subject: line.slice(tab + 1) };
+        });
+    } catch (err) {
+      return { error: `Couldn't inspect commits since launch: ${(err as Error).message}` };
+    }
+
+    let uncommitted: string[] = [];
+    try {
+      const { stdout } = await execFileA("git", ["-C", cwd, "status", "--porcelain"], {
+        windowsHide: true,
+        timeout: 10_000,
+      });
+      uncommitted = stdout
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.length > 0);
+    } catch (err) {
+      return { error: `Couldn't inspect working tree: ${(err as Error).message}` };
+    }
+
+    return { branch, launchTag, command, commits, uncommitted };
+  });
+}
+
+/**
+ * R5 Rollback — wait for confirmed child exit, then `git reset --hard <launch-tag>`
+ * + `git clean -fd` (serialised per checkout), remove the state dir, and forget the tab.
+ */
+export async function rollbackTab(id: string): Promise<{ ok: true; command: string } | { error: string }> {
+  const record = records.get(id);
+  if (!record) return { error: "No such autonomous tab." };
+  if (!record.launchTag) return { error: "No launch tag recorded — nothing to roll back to." };
+  await managers.get(id)?.stopAndWait();
+  const launchTag = record.launchTag;
+  const command = `git reset --hard ${launchTag} && git clean -fd`;
+  const gitErr = await withCheckoutLock(record.projectDir, async () => {
+    try {
+      await execFileA("git", ["-C", record.projectDir, "reset", "--hard", launchTag], { windowsHide: true, timeout: 30_000 });
+      await execFileA("git", ["-C", record.projectDir, "clean", "-fd"], { windowsHide: true, timeout: 30_000 });
+      return null;
+    } catch (err) {
+      return `Rollback failed: ${(err as Error).message}`;
+    }
+  });
+  if (gitErr) return { error: gitErr };
   try {
     fs.rmSync(path.join(record.projectDir, ".multiclaude", record.taskName), { recursive: true, force: true });
   } catch {

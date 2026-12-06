@@ -7,6 +7,7 @@ import { hasBlockers, isUsageLimit, nextModel, parseResetTime, tail } from "./lo
 import { parseStream, type ParsedEvent } from "./streamParse.js";
 import { renderEvent } from "./renderEvent.js";
 import { extractStep, parseGitLogLine, type StatusStrip } from "./status.js";
+import { withCheckoutLock } from "./gitLock.js";
 
 /**
  * AutonomousManager owns one autonomous run's `claude` child process, the way
@@ -442,51 +443,59 @@ export class AutonomousManager {
    * original error that killed the run.
    */
   private commitPartialWork(reason: string): Promise<void> {
-    return new Promise((resolve) => {
-      const cwd = this.config.cwd;
-      execFile("git", ["-C", cwd, "status", "--porcelain"], { windowsHide: true }, (err, stdout) => {
-        if (err || !stdout.trim()) return resolve(); // not a repo, or nothing to salvage
-        const files = stdout.trim().split(/\r?\n/).length;
-        const step = this.currentStep ?? "an unknown step";
-        const msg =
-          `wip: partial ${step} — run aborted (${reason})\n\n` +
-          `Auto-committed by multiclaude so the working tree is clean for the next run.\n` +
-          `This work was NOT verified and may be half-finished. To discard it, roll the\n` +
-          `run back with its launch tag (${this.config.launchTag ?? "see the run's tag"}).`;
-        execFile("git", ["-C", cwd, "add", "-A"], { windowsHide: true }, (addErr) => {
-          if (addErr) {
-            this.pushEvent("wip-commit", { ok: false, message: tail(addErr.message) });
-            return resolve();
-          }
-          execFile("git", ["-C", cwd, "commit", "-m", msg], { windowsHide: true }, (cErr, cOut) => {
-            if (cErr) {
-              this.pushEvent("wip-commit", { ok: false, message: tail(cErr.message) });
-              return resolve();
-            }
-            this.pushEvent("wip-commit", { ok: true, files, step, reason, detail: tail(cOut) });
-            resolve();
+    return withCheckoutLock(
+      this.config.cwd,
+      () =>
+        new Promise<void>((resolve) => {
+          const cwd = this.config.cwd;
+          execFile("git", ["-C", cwd, "status", "--porcelain"], { windowsHide: true }, (err, stdout) => {
+            if (err || !stdout.trim()) return resolve(); // not a repo, or nothing to salvage
+            const files = stdout.trim().split(/\r?\n/).length;
+            const step = this.currentStep ?? "an unknown step";
+            const msg =
+              `wip: partial ${step} — run aborted (${reason})\n\n` +
+              `Auto-committed by multiclaude so the working tree is clean for the next run.\n` +
+              `This work was NOT verified and may be half-finished. To discard it, roll the\n` +
+              `run back with its launch tag (${this.config.launchTag ?? "see the run's tag"}).`;
+            execFile("git", ["-C", cwd, "add", "-A"], { windowsHide: true }, (addErr) => {
+              if (addErr) {
+                this.pushEvent("wip-commit", { ok: false, message: tail(addErr.message) });
+                return resolve();
+              }
+              execFile("git", ["-C", cwd, "commit", "-m", msg], { windowsHide: true }, (cErr, cOut) => {
+                if (cErr) {
+                  this.pushEvent("wip-commit", { ok: false, message: tail(cErr.message) });
+                  return resolve();
+                }
+                this.pushEvent("wip-commit", { ok: true, files, step, reason, detail: tail(cOut) });
+                resolve();
+              });
+            });
           });
-        });
-      });
-    });
+        })
+    );
   }
 
   /** Reconcile last-commit from git (decisions Q2 — event-driven, at the turn boundary, not a timer). */
   private reconcileLastCommit(): Promise<void> {
-    return new Promise((resolve) => {
-      execFile(
-        "git",
-        ["-C", this.config.cwd, "log", "-1", "--format=%h %s"],
-        { timeout: 5000, windowsHide: true },
-        (err, stdout) => {
-          if (!err) {
-            const parsed = parseGitLogLine(stdout);
-            if (parsed) this.lastCommit = parsed;
-          }
-          resolve();
-        }
-      );
-    });
+    return withCheckoutLock(
+      this.config.cwd,
+      () =>
+        new Promise<void>((resolve) => {
+          execFile(
+            "git",
+            ["-C", this.config.cwd, "log", "-1", "--format=%h %s"],
+            { timeout: 5000, windowsHide: true },
+            (err, stdout) => {
+              if (!err) {
+                const parsed = parseGitLogLine(stdout);
+                if (parsed) this.lastCommit = parsed;
+              }
+              resolve();
+            }
+          );
+        })
+    );
   }
 
   private delay(ms: number): Promise<void> {
@@ -634,20 +643,31 @@ export class AutonomousManager {
     }
   }
 
+  /** Stop the loop and await confirmed process-tree exit (bounded wait). */
+  async stopAndWait(timeoutMs = 5000): Promise<void> {
+    this.stop();
+    const wait = this.pendingStop;
+    if (!wait) return;
+    await Promise.race([
+      wait,
+      new Promise<void>((r) => setTimeout(r, timeoutMs)),
+    ]);
+    if (this.pendingStop === wait) this.pendingStop = null;
+  }
+
   /** R5 Pause: stop cleanly, session preserved. An in-flight turn hasn't committed, so it's safe. */
   pause(): void {
     this.stop();
     this.setState("paused");
   }
 
-  /** R5 Kill: hard stop; the working tree may be mid-step, so mark it inconsistent. */
-  kill(): void {
-    this.stop(); // kills the process tree first, so nothing is still writing
+  /** R5 Kill: hard stop; confirm child exit before salvaging partial work into a WIP commit. */
+  async kill(): Promise<void> {
+    const waitExit = this.stopAndWait();
     this.lastError = "Killed — the working tree may be mid-step; state could be inconsistent.";
     this.setState("error");
-    // Salvage in the background: kill() is sync for the route, and the wip-commit
-    // event tells the UI when the tree has been cleaned up.
-    void this.commitPartialWork("killed mid-step");
+    await waitExit;
+    await this.commitPartialWork("killed mid-step");
   }
 
   /**

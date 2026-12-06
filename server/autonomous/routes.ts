@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { createTab, getTab, listTabs, relaunchTab, pauseTab, resumeTab, killTab, rollbackTab, type CreateTabInput } from "./registry.js";
+import { createTab, getTab, listTabs, relaunchTab, pauseTab, resumeTab, killTab, previewRollback, rollbackTab, type CreateTabInput } from "./registry.js";
 import { hasBlockers } from "./loop.js";
 import { runPreflight } from "./preflight.js";
 import { armRun, ArmRefused } from "./arming.js";
@@ -257,7 +257,7 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
     app.post(`/api/autonomous/:id/${action}`, async (req, reply) => {
       const { id } = req.params as { id: string };
       const fn = { pause: pauseTab, resume: resumeTab, kill: killTab }[action];
-      const record = fn(id);
+      const record = await fn(id);
       if (!record) {
         reply.code(404);
         return { error: "No such autonomous tab (or its supervisor isn't live)." };
@@ -266,9 +266,19 @@ export function registerAutonomousRoutes(app: FastifyInstance, sessions?: Sessio
     });
   }
 
+  app.get("/api/autonomous/:id/rollback-preview", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const result = await previewRollback(id);
+    if ("error" in result) {
+      reply.code(result.error === "No such autonomous tab." ? 404 : 400);
+      return result;
+    }
+    return result;
+  });
+
   app.post("/api/autonomous/:id/rollback", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const result = rollbackTab(id);
+    const result = await rollbackTab(id);
     if ("error" in result) {
       reply.code(400);
       return result;
