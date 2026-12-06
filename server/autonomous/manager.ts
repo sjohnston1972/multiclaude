@@ -8,6 +8,7 @@ import { parseStream, type ParsedEvent } from "./streamParse.js";
 import { renderEvent } from "./renderEvent.js";
 import { extractStep, parseGitLogLine, type StatusStrip } from "./status.js";
 import { withCheckoutLock } from "./gitLock.js";
+import { resolveClaudeBin } from "./claudeBin.js";
 
 /**
  * AutonomousManager owns one autonomous run's `claude` child process, the way
@@ -564,10 +565,25 @@ export class AutonomousManager {
 
   private invokeOnce(resume: boolean, conversationId: string, gen: number): Promise<{ code: number }> {
     return new Promise((resolve) => {
-      const { command, args } = this.config.spawn ?? {
-        command: "claude",
-        args: buildClaudeArgs(this.config, conversationId, resume, this.activeModel),
-      };
+      let command: string;
+      let args: string[];
+      if (this.config.spawn) {
+        command = this.config.spawn.command;
+        args = this.config.spawn.args;
+      } else {
+        const resolved = resolveClaudeBin();
+        if (!resolved.ok) {
+          if (gen === this.runGen) {
+            this.pushEvent("spawn-error", { message: resolved.message });
+            this.turnText += " " + resolved.message;
+            this.errorText += " " + resolved.message;
+          }
+          resolve({ code: -1 });
+          return;
+        }
+        command = resolved.command;
+        args = buildClaudeArgs(this.config, conversationId, resume, this.activeModel);
+      }
       let child: ChildProcess;
       try {
         child = spawn(command, args, {

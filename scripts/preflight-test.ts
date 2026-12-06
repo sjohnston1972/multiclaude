@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runPreflight } from "../server/autonomous/preflight.js";
+import { resolveClaudeBin } from "../server/autonomous/claudeBin.js";
 
 let failures = 0;
 const check = (name: string, cond: boolean, extra = "") => {
@@ -130,6 +131,43 @@ fs.writeFileSync(badMd, "# stuff\n\nno discipline here\n");
   const r = await runPreflight(dir);
   check("stray: not armable", r.armable === false);
   check("stray: named in detail", (r.checks.find((c) => c.id === "clean-tree")?.detail ?? "").includes("stray.ts"));
+}
+
+// --- B14: shim-only claude install fails preflight with plain-English fix ---
+{
+  const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-pf-shim-"));
+  const exeDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-pf-exe-"));
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-pf-empty-"));
+  fs.writeFileSync(path.join(shimDir, "claude.cmd"), "@echo off\r\n");
+  fs.writeFileSync(path.join(shimDir, "claude.ps1"), "# shim\n");
+  fs.writeFileSync(path.join(exeDir, "claude.exe"), "stub");
+
+  const rShim = resolveClaudeBin({ PATH: shimDir }, "win32");
+  check("B14: shim-only PATH detected", !rShim.ok && rShim.kind === "shim-only" && rShim.message.includes("claude.exe") && rShim.message.includes("claude install"), JSON.stringify(rShim));
+
+  const rBoth = resolveClaudeBin({ PATH: `${shimDir}${path.delimiter}${exeDir}` }, "win32");
+  check("B14: native claude.exe wins over earlier shim", rBoth.ok && rBoth.command === path.join(exeDir, "claude.exe"), JSON.stringify(rBoth));
+
+  const rMiss = resolveClaudeBin({ PATH: emptyDir }, "win32");
+  check("B14: missing PATH returns missing", !rMiss.ok && rMiss.kind === "missing", JSON.stringify(rMiss));
+
+  // Verify runPreflight surfaces the shim-only message when PATH has only shims (plus git's dir so git checks still run).
+  const dir = seedRepo();
+  const prevPath = process.env.PATH;
+  const gitBin = path.dirname(execFileSync("where.exe", ["git"], { encoding: "utf8" }).trim().split(/\r?\n/)[0]);
+  process.env.PATH = `${shimDir}${path.delimiter}${gitBin}`;
+  process.env.MULTICLAUDE_CLAUDE_MD = goodMd;
+  try {
+    const r = await runPreflight(dir);
+    const cli = r.checks.find((c) => c.id === "claude-cli");
+    check("B14: preflight fails claude-cli on shim-only install", cli?.level === "fail" && cli.detail.includes("claude.exe") && cli.detail.includes("claude install"), JSON.stringify(cli));
+    check("B14: preflight blocks launch on shim-only install", r.canLaunch === false);
+  } finally {
+    process.env.PATH = prevPath;
+    for (const d of [shimDir, exeDir, emptyDir, dir]) {
+      try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+    }
+  }
 }
 
 try {
