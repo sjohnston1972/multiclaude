@@ -33,6 +33,7 @@ import Hero from "./Hero";
 import FolderPickerModal from "./FolderPickerModal";
 import { updateFavicon } from "./favicon";
 import { notify } from "./notifications";
+import { focusSession } from "./focusSession";
 import { Button, Modal, ToolbarButton } from "./components";
 
 export default function App() {
@@ -40,6 +41,7 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>({ fontSize: 14, scrollback: 10000 });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
   const [showSessions, setShowSessions] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [showAutonomous, setShowAutonomous] = useState(false);
@@ -520,6 +522,35 @@ export default function App() {
     [model, collectTerminalTabs, selectTab]
   );
 
+  // Jump to the session that has been waiting for you the longest (rang the
+  // bell longest ago and still unseen). Background sessions with no tab get
+  // reopened in one. Each press moves on to the next waiting session.
+  const jumpToWaiting = useCallback(() => {
+    if (!model) return;
+    const waiting = liveSessions
+      .filter((s) => dots[s.id])
+      .sort((a, b) => a.lastBellAt - b.lastBellAt);
+    const next = waiting[0];
+    if (!next) {
+      setHint("No sessions are waiting for you.");
+      return;
+    }
+    const tab = collectTerminalTabs().find(
+      (t) => (t.getConfig() as { sessionId?: string })?.sessionId === next.id
+    );
+    if (tab) selectTab(tab.getId());
+    else reattach(next);
+    // Count it as seen now, so the next press goes to the next one rather
+    // than waiting for the 5-second refresh to clear this dot.
+    lastSeenRef.current[next.id] = Date.now();
+    setDots((d) => ({ ...d, [next.id]: false }));
+    // A pane that was already on screen doesn't get a "became visible"
+    // event, so ask it to take keyboard focus directly.
+    requestAnimationFrame(() => focusSession(next.id));
+    const left = waiting.length - 1;
+    setHint(left > 0 ? `${left} more waiting` : null);
+  }, [model, liveSessions, dots, collectTerminalTabs, selectTab, reattach]);
+
   const killAllFromList = useCallback(async () => {
     try {
       const result = await api<{ killedIds: string[]; failed: string[] }>(
@@ -569,6 +600,13 @@ export default function App() {
           run: () => reattach(s),
         });
       });
+    cmds.push({
+      id: "a:next",
+      title: "Jump to next waiting session",
+      subtitle: "Ctrl+Shift+Space",
+      group: "Actions",
+      run: jumpToWaiting,
+    });
     cmds.push({ id: "a:new", title: "New session…", group: "Actions", run: () => setShowNew(true) });
     cmds.push({ id: "a:bcast", title: "Broadcast to all…", group: "Actions", run: () => setShowBroadcast(true) });
     cmds.push({ id: "a:sessions", title: "Sessions list…", group: "Actions", run: () => setShowSessions(true) });
@@ -586,7 +624,7 @@ export default function App() {
       run: () => void killAllFromList(),
     });
     return cmds;
-  }, [collectTerminalTabs, liveSessions, selectTab, reattach, applyPreset, killAllFromList]);
+  }, [collectTerminalTabs, liveSessions, selectTab, reattach, applyPreset, killAllFromList, jumpToWaiting]);
 
   useEffect(() => {
     // Note: some browsers reserve Ctrl+Tab / Ctrl+Shift+T for themselves and
@@ -597,6 +635,10 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         setShowPalette((p) => !p);
+      } else if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === "Space") {
+        e.preventDefault();
+        e.stopPropagation();
+        jumpToWaiting();
       } else if (e.ctrlKey && e.shiftKey && e.code === "KeyT") {
         e.preventDefault();
         setShowNew(true);
@@ -607,7 +649,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [cycleTab]);
+  }, [cycleTab, jumpToWaiting]);
 
   // ---------------------------------------------------------------- factory
   const factory = useCallback(
@@ -645,6 +687,12 @@ export default function App() {
     const t = setTimeout(() => setError(null), 8000);
     return () => clearTimeout(t);
   }, [error]);
+
+  useEffect(() => {
+    if (!hint) return;
+    const t = setTimeout(() => setHint(null), 2500);
+    return () => clearTimeout(t);
+  }, [hint]);
 
   useEffect(() => {
     if (!notice) return;
@@ -691,6 +739,24 @@ export default function App() {
             LAN exposed
           </span>
         )}
+        <button
+          onClick={jumpToWaiting}
+          title="Jump to the session that has been waiting for you the longest (Ctrl+Shift+Space)"
+          className={
+            "mr-1 flex items-center gap-1.5 rounded border px-2 py-1 text-xs " +
+            (attentionIds.size > 0
+              ? "border-emerald-600/70 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/60"
+              : "border-neutral-700 text-neutral-500 hover:bg-neutral-700 hover:text-white")
+          }
+        >
+          <span
+            className={
+              "inline-block h-2 w-2 rounded-full " +
+              (attentionIds.size > 0 ? "bg-emerald-400" : "bg-neutral-600")
+            }
+          />
+          {attentionIds.size > 0 ? `${attentionIds.size} waiting` : "None waiting"}
+        </button>
         <ToolbarButton onClick={() => setShowNew(true)} title="Open a new terminal session">
           ＋ New session
         </ToolbarButton>
@@ -887,6 +953,12 @@ export default function App() {
             </Button>
           </div>
         </Modal>
+      )}
+
+      {hint && (
+        <div className="pointer-events-none absolute left-1/2 top-12 z-50 -translate-x-1/2 rounded border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-sm text-neutral-200 shadow-lg">
+          {hint}
+        </div>
       )}
 
       {(error || notice) && (

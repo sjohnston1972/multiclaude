@@ -6,6 +6,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { SearchAddon } from "@xterm/addon-search";
 import type { TabNode } from "flexlayout-react";
 import { copyToClipboard } from "./clipboard";
+import { onFocusSession } from "./focusSession";
 
 type ConnState = "connecting" | "connected" | "disconnected" | "exited";
 
@@ -336,9 +337,11 @@ export default function TerminalPane({
     });
 
     term.focus();
+    const stopFocusListener = onFocusSession(sessionId, () => term.focus());
 
     return () => {
       disposed = true;
+      stopFocusListener();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (noticeTimer.current) clearTimeout(noticeTimer.current);
       node?.removeEventListener("visibility");
