@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import fs from "node:fs";
 import { trackTerminalBell } from "./terminalBell.js";
+import { parseStatusV2 } from "./gitStatus.js";
 import path from "node:path";
 import { readSessionSpecs, writeSessionSpecs, type SessionSpec } from "./stateStore.js";
 
@@ -17,7 +18,7 @@ import { readSessionSpecs, writeSessionSpecs, type SessionSpec } from "./stateSt
 
 const SCROLLBACK_LIMIT = 500_000; // ~500 KB of recent output per session
 const KILL_GRACE_MS = 700; // Ctrl-C first, hard kill after this
-const BRANCH_REFRESH_MS = 30_000;
+const BRANCH_REFRESH_MS = 15_000;
 
 export interface Session {
   id: string;
@@ -31,6 +32,10 @@ export interface Session {
   branch: string | null;
   /** Whether the working directory is inside a git repo (true even before the first commit). */
   isRepo: boolean;
+  /** Uncommitted changed files, and commits ahead/behind upstream (null = unknown / no upstream). */
+  changes: number | null;
+  ahead: number | null;
+  behind: number | null;
   lastOutputAt: number;
   /** When the shell last rang the terminal bell (\x07) — claude does this when it wants attention. */
   lastBellAt: number;
@@ -49,6 +54,9 @@ export interface SessionInfo {
   title: string;
   branch: string | null;
   isRepo: boolean;
+  changes: number | null;
+  ahead: number | null;
+  behind: number | null;
   cwd: string;
   pid: number;
   createdAt: number;
@@ -214,6 +222,9 @@ export class SessionManager {
       title: s.branch ? `${s.title} (${s.branch})` : s.title,
       branch: s.branch,
       isRepo: s.isRepo,
+      changes: s.changes,
+      ahead: s.ahead,
+      behind: s.behind,
       cwd: s.cwd,
       pid: s.pty.pid,
       createdAt: s.createdAt,
@@ -245,6 +256,9 @@ export class SessionManager {
       initialCommand: opts.initialCommand,
       branch: null,
       isRepo: false,
+      changes: null,
+      ahead: null,
+      behind: null,
       lastOutputAt: Date.now(),
       lastBellAt: 0,
       scrollback: [],
@@ -441,28 +455,30 @@ export class SessionManager {
     for (const s of this.sessions.values()) this.refreshGit(s);
   }
 
-  /** Detect whether cwd is a git repo and, if so, its current branch. */
+  /**
+   * One `git status` per refresh gives the branch, the number of uncommitted
+   * files and commits ahead/behind upstream. --no-optional-locks stops this
+   * background poll from taking git's index lock, so it can never get in the
+   * way of a git command Claude (or you) is running in the same repo.
+   */
   private refreshGit(s: Session): void {
     execFile(
       "git",
-      ["-C", s.cwd, "rev-parse", "--is-inside-work-tree"],
-      { timeout: 5000, windowsHide: true },
+      ["--no-optional-locks", "-C", s.cwd, "status", "--porcelain=v2", "--branch"],
+      { timeout: 5000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout) => {
         if (s.exited) return;
-        s.isRepo = !err && stdout.trim() === "true";
-        if (!s.isRepo) {
-          s.branch = null;
+        if (err) {
+          s.isRepo = false;
+          s.branch = s.changes = s.ahead = s.behind = null;
           return;
         }
-        execFile(
-          "git",
-          ["-C", s.cwd, "branch", "--show-current"],
-          { timeout: 5000, windowsHide: true },
-          (e2, out2) => {
-            if (s.exited) return;
-            s.branch = e2 ? null : out2.trim() || null;
-          }
-        );
+        const g = parseStatusV2(stdout);
+        s.isRepo = true;
+        s.branch = g.branch;
+        s.changes = g.changes;
+        s.ahead = g.ahead;
+        s.behind = g.behind;
       }
     );
   }

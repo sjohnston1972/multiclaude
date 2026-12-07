@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Actions,
   DockLocation,
@@ -553,8 +553,46 @@ export default function App() {
           />
         );
       }
+      // Git state of the session's folder: uncommitted files, and commits
+      // not yet pushed (↑) or not yet pulled (↓).
+      const s = sid ? liveSessions.find((x) => x.id === sid) : undefined;
+      if (s?.isRepo) {
+        const badges: ReactNode[] = [];
+        if (s.changes) {
+          badges.push(
+            <span
+              key="changes"
+              className="text-amber-400"
+              title={`${s.changes} file${s.changes === 1 ? "" : "s"} with uncommitted changes`}
+            >
+              ●{s.changes}
+            </span>
+          );
+        }
+        if (s.ahead) {
+          badges.push(
+            <span key="ahead" className="text-sky-400" title={`${s.ahead} commit${s.ahead === 1 ? "" : "s"} not pushed yet`}>
+              ↑{s.ahead}
+            </span>
+          );
+        }
+        if (s.behind) {
+          badges.push(
+            <span key="behind" className="text-violet-400" title={`${s.behind} commit${s.behind === 1 ? "" : "s"} to pull`}>
+              ↓{s.behind}
+            </span>
+          );
+        }
+        if (badges.length) {
+          rv.buttons.unshift(
+            <span key="git" className="ml-1 flex items-center gap-1 font-mono text-[10px]">
+              {badges}
+            </span>
+          );
+        }
+      }
     },
-    [dots]
+    [dots, liveSessions]
   );
 
   // ----------------------------------------- attention routing (title/favicon)

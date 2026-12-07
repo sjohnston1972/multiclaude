@@ -5,6 +5,10 @@ export interface SessionInfo {
   title: string;
   branch: string | null;
   isRepo: boolean;
+  /** Uncommitted changed files; commits ahead/behind upstream (null = unknown / no upstream). */
+  changes: number | null;
+  ahead: number | null;
+  behind: number | null;
   cwd: string;
   pid: number;
   createdAt: number;
