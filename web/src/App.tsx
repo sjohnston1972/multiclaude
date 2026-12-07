@@ -11,7 +11,7 @@ import {
   type ILayoutApi,
   type ITabRenderValues,
 } from "flexlayout-react";
-import { api, AppSettings, AppState, SessionInfo } from "./api";
+import { api, AppSettings, AppState, SessionInfo, WorkspaceSummary } from "./api";
 import {
   GLOBAL_LAYOUT_OPTS,
   countRenderableTabs,
@@ -27,6 +27,7 @@ import NewSessionDialog from "./NewSessionDialog";
 import SettingsModal from "./SettingsModal";
 import HealthModal from "./HealthModal";
 import BroadcastModal from "./BroadcastModal";
+import WorkspacesModal from "./WorkspacesModal";
 import RestoreModal, { type RestorableSpec } from "./RestoreModal";
 import CommandPalette, { type Command } from "./CommandPalette";
 import Hero from "./Hero";
@@ -48,6 +49,8 @@ export default function App() {
   const [autonomousDir, setAutonomousDir] = useState(""); // last project used, to pre-fill pre-flight
   const [showSettings, setShowSettings] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
+  const [showWorkspaces, setShowWorkspaces] = useState(false);
+  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[] | null>(null);
   const [showBroadcast, setShowBroadcast] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [liveSessions, setLiveSessions] = useState<SessionInfo[]>([]);
@@ -367,6 +370,88 @@ export default function App() {
     [model, persistLayout]
   );
 
+  // ------------------------------------------------------ saved workspaces
+  const loadWorkspaces = useCallback(() => {
+    api<WorkspaceSummary[]>("/api/workspaces")
+      .then(setWorkspaces)
+      .catch(() => setWorkspaces([]));
+  }, []);
+  useEffect(loadWorkspaces, [loadWorkspaces]);
+
+  // Save the panes open now under a name. Returns an error message, or null.
+  const saveWorkspace = useCallback(
+    async (name: string): Promise<string | null> => {
+      if (!model) return "Nothing to save yet.";
+      try {
+        await api("/api/workspaces", { method: "POST", body: { name, layout: model.toJson() } });
+        loadWorkspaces();
+        return null;
+      } catch (e) {
+        return (e as Error).message;
+      }
+    },
+    [model, loadWorkspaces]
+  );
+
+  // Start fresh sessions for a saved workspace and switch to its layout. Tabs
+  // already open are kept, as extra tabs in the first pane group — the same
+  // place a refresh would put them — so nothing running gets hidden.
+  const openWorkspace = useCallback(
+    async (ws: WorkspaceSummary) => {
+      try {
+        const r = await api<{ layout: IJsonModel; sessions: SessionInfo[]; warnings: string[] }>(
+          `/api/workspaces/${encodeURIComponent(ws.id)}/open`,
+          { method: "POST" }
+        );
+        const m = Model.fromJson({ ...r.layout, global: GLOBAL_LAYOUT_OPTS });
+        const shown = new Set<string>();
+        let firstTabset: string | undefined;
+        m.visitNodes((n) => {
+          if (!firstTabset && n.getType() === "tabset") firstTabset = n.getId();
+          if (n.getType() === "tab") {
+            const sid = ((n as TabNode).getConfig() as { sessionId?: string })?.sessionId;
+            if (sid) shown.add(sid);
+          }
+        });
+        const extra: IJsonTabNode[] = [];
+        model?.visitNodes((n) => {
+          if (n.getType() !== "tab") return;
+          const t = n as TabNode;
+          const comp = t.getComponent();
+          if (comp !== "terminal" && comp !== "autonomous") return;
+          const sid = (t.getConfig() as { sessionId?: string })?.sessionId;
+          if (sid && shown.has(sid)) return;
+          extra.push({ type: "tab", name: t.getName(), component: comp, config: t.getConfig() });
+        });
+        for (const s of r.sessions) if (!shown.has(s.id)) extra.push(tabJson(s));
+        if (firstTabset) {
+          for (const t of extra) m.doAction(Actions.addTab(t, firstTabset, DockLocation.CENTER, -1, false));
+        }
+        setModel(m);
+        setTabCount(countRenderableTabs(m));
+        persistLayout(m, true);
+        setShowWorkspaces(false);
+        if (r.warnings.length) setNotice(r.warnings.join(" "));
+        setHint(`Opened "${ws.name}"`);
+      } catch (e) {
+        setError((e as Error).message);
+      }
+    },
+    [model, persistLayout]
+  );
+
+  const deleteWorkspace = useCallback(
+    async (ws: WorkspaceSummary) => {
+      try {
+        await api(`/api/workspaces/${encodeURIComponent(ws.id)}`, { method: "DELETE" });
+      } catch (e) {
+        setError((e as Error).message);
+      }
+      loadWorkspaces();
+    },
+    [loadWorkspaces]
+  );
+
   // ------------------------------------------------------------ session list
   const reattach = useCallback(
     (s: SessionInfo) => {
@@ -608,6 +693,16 @@ export default function App() {
       run: jumpToWaiting,
     });
     cmds.push({ id: "a:new", title: "New session…", group: "Actions", run: () => setShowNew(true) });
+    cmds.push({ id: "a:ws", title: "Workspaces — save or open…", group: "Actions", run: () => setShowWorkspaces(true) });
+    (workspaces ?? []).forEach((w) =>
+      cmds.push({
+        id: `ws:${w.id}`,
+        title: `Open workspace: ${w.name}`,
+        subtitle: w.panes.map((p) => p.name).join(" · "),
+        group: "Workspaces",
+        run: () => void openWorkspace(w),
+      })
+    );
     cmds.push({ id: "a:bcast", title: "Broadcast to sessions…", group: "Actions", run: () => setShowBroadcast(true) });
     cmds.push({ id: "a:sessions", title: "Sessions list…", group: "Actions", run: () => setShowSessions(true) });
     cmds.push({ id: "a:health", title: "Health", group: "Actions", run: () => setShowHealth(true) });
@@ -624,7 +719,7 @@ export default function App() {
       run: () => void killAllFromList(),
     });
     return cmds;
-  }, [collectTerminalTabs, liveSessions, selectTab, reattach, applyPreset, killAllFromList, jumpToWaiting]);
+  }, [collectTerminalTabs, liveSessions, selectTab, reattach, applyPreset, killAllFromList, jumpToWaiting, workspaces, openWorkspace]);
 
   useEffect(() => {
     // Note: some browsers reserve Ctrl+Tab / Ctrl+Shift+T for themselves and
@@ -770,6 +865,12 @@ export default function App() {
           Sessions
         </ToolbarButton>
         <ToolbarButton
+          onClick={() => setShowWorkspaces(true)}
+          title="Save the panes you have open as a named workspace, or reopen a saved one"
+        >
+          Workspaces
+        </ToolbarButton>
+        <ToolbarButton
           onClick={() => setShowBroadcast(true)}
           title="Send a command to all sessions, or the ones you pick"
         >
@@ -844,6 +945,8 @@ export default function App() {
               onOpenFolder={(cwd) => void openFolderSession(cwd)}
               onNewSession={() => setShowNew(true)}
               onBlankShell={() => void openBlankShell()}
+              workspaces={workspaces ?? []}
+              onOpenWorkspace={(w) => void openWorkspace(w)}
             />
           </div>
         )}
@@ -900,6 +1003,17 @@ export default function App() {
       )}
 
       {showHealth && <HealthModal onClose={() => setShowHealth(false)} />}
+
+      {showWorkspaces && (
+        <WorkspacesModal
+          workspaces={workspaces}
+          openPaneCount={collectTerminalTabs().length}
+          onSave={saveWorkspace}
+          onOpen={(w) => void openWorkspace(w)}
+          onDelete={deleteWorkspace}
+          onClose={() => setShowWorkspaces(false)}
+        />
+      )}
 
       {showBroadcast && (
         <BroadcastModal

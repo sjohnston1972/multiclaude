@@ -9,6 +9,7 @@ import { SessionManager } from "./sessionManager.js";
 import { readState, writeState, rememberFolder } from "./stateStore.js";
 import { registerLauncherRoutes, validateDirPath, workspaceRoot } from "./launcher.js";
 import { pruneOldImages, registerImageRoutes } from "./images.js";
+import { registerWorkspaceRoutes } from "./workspaces.js";
 import { registerAutonomousRoutes } from "./autonomous/routes.js";
 import { attachAutonomousViewer } from "./autonomous/manager.js";
 import { getManager, getTab, loadPersisted, shutdownAutonomous } from "./autonomous/registry.js";
@@ -309,6 +310,7 @@ app.delete("/api/sessions/:id", async (req, reply) => {
 // ---------------------------------------------------------------------------
 
 registerLauncherRoutes(app);
+registerWorkspaceRoutes(app, sessions);
 registerImageRoutes(app);
 registerAutonomousRoutes(app, sessions);
 loadPersisted(); // bring back autonomous tabs from a previous run (offered for relaunch)

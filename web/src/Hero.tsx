@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "./api";
+import { api, type WorkspaceSummary } from "./api";
 
 interface RecentWorkspace {
   path: string;
@@ -23,10 +23,14 @@ export default function Hero({
   onOpenFolder,
   onNewSession,
   onBlankShell,
+  workspaces,
+  onOpenWorkspace,
 }: {
   onOpenFolder: (cwd: string) => void;
   onNewSession: () => void;
   onBlankShell: () => void;
+  workspaces: WorkspaceSummary[];
+  onOpenWorkspace: (ws: WorkspaceSummary) => void;
 }) {
   const [recent, setRecent] = useState<RecentWorkspace[] | null>(null);
 
@@ -53,19 +57,53 @@ export default function Hero({
             Pick up where you left off.
           </h1>
           <p className="mt-2 max-w-prose text-sm text-neutral-400">
-            No sessions are open. Reconnect to a recent workspace, or start
-            somewhere new — each opens a real terminal running Claude Code.
+            No sessions are open. Reopen a saved workspace or a recent folder,
+            or start somewhere new — each opens a real terminal running Claude Code.
           </p>
         </div>
 
-        {/* Recent workspace tiles */}
+        {/* Saved workspace tiles */}
+        {workspaces.length > 0 && (
+          <div className="mb-8">
+            <p className="mb-2 font-mono text-[11px] uppercase tracking-widest text-neutral-600">
+              Saved workspaces
+            </p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {workspaces.map((w) => (
+                <button
+                  key={w.id}
+                  onClick={() => onOpenWorkspace(w)}
+                  title={`Reopen ${w.panes.length} pane${w.panes.length === 1 ? "" : "s"}:\n${w.panes.map((p) => p.cwd).join("\n")}`}
+                  className="group flex items-center justify-between gap-3 rounded-lg border border-neutral-800 bg-neutral-900/60 px-4 py-3 text-left transition-colors hover:border-blue-500/50 hover:bg-neutral-800/60"
+                >
+                  <span className="min-w-0">
+                    <span className="flex items-center gap-2">
+                      <span className="truncate font-medium text-neutral-100">{w.name}</span>
+                      <span className="rounded bg-blue-900/70 px-1.5 py-0.5 font-mono text-[10px] text-blue-300">
+                        {w.panes.length} pane{w.panes.length === 1 ? "" : "s"}
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block truncate font-mono text-xs text-neutral-500">
+                      {w.panes.map((p) => p.name).join(" · ")}
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-mono text-xs text-neutral-600 transition-colors group-hover:text-blue-400">
+                    Open ▸
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Recent folder tiles */}
         {recent === null ? (
-          <p className="font-mono text-sm text-neutral-600">loading recent workspaces…</p>
+          <p className="font-mono text-sm text-neutral-600">loading recent folders…</p>
         ) : recent.length > 0 ? (
           <>
             <div className="mb-2 flex items-center justify-between">
               <p className="font-mono text-[11px] uppercase tracking-widest text-neutral-600">
-                Recent workspaces
+                Recent folders
               </p>
               <button
                 onClick={() => {
@@ -74,7 +112,7 @@ export default function Hero({
                     .catch(() => {});
                 }}
                 className="font-mono text-[11px] text-neutral-600 hover:text-neutral-300"
-                title="Forget all recent workspaces"
+                title="Forget all recent folders"
               >
                 clear history
               </button>
@@ -117,7 +155,7 @@ export default function Hero({
           </>
         ) : (
           <p className="rounded-lg border border-dashed border-neutral-800 px-4 py-6 text-center text-sm text-neutral-500">
-            No recent workspaces yet. Open your first session below.
+            No recent folders yet. Open your first session below.
           </p>
         )}
 

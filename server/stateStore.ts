@@ -92,6 +92,6 @@ export function rememberFolder(folder: string): string | undefined {
     writeState(state);
   } catch (err) {
     console.error("multiclaude: couldn't save recent folders:", (err as Error).message);
-    return "Couldn't save this folder in Recent Workspaces. The shell is still available.";
+    return "Couldn't save this folder in Recent folders. The shell is still available.";
   }
 }

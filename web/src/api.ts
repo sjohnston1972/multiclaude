@@ -14,6 +14,13 @@ export interface SessionInfo {
   warning?: string;
 }
 
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  savedAt: number;
+  panes: { cwd: string; name: string; claude: boolean }[];
+}
+
 export interface AppSettings {
   fontSize: number;
   scrollback: number;
