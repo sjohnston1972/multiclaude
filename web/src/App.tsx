@@ -608,7 +608,7 @@ export default function App() {
       run: jumpToWaiting,
     });
     cmds.push({ id: "a:new", title: "New session…", group: "Actions", run: () => setShowNew(true) });
-    cmds.push({ id: "a:bcast", title: "Broadcast to all…", group: "Actions", run: () => setShowBroadcast(true) });
+    cmds.push({ id: "a:bcast", title: "Broadcast to sessions…", group: "Actions", run: () => setShowBroadcast(true) });
     cmds.push({ id: "a:sessions", title: "Sessions list…", group: "Actions", run: () => setShowSessions(true) });
     cmds.push({ id: "a:health", title: "Health", group: "Actions", run: () => setShowHealth(true) });
     cmds.push({ id: "a:settings", title: "Settings", group: "Actions", run: () => setShowSettings(true) });
@@ -771,7 +771,7 @@ export default function App() {
         </ToolbarButton>
         <ToolbarButton
           onClick={() => setShowBroadcast(true)}
-          title="Send a command to every session at once"
+          title="Send a command to all sessions, or the ones you pick"
         >
           Broadcast
         </ToolbarButton>
@@ -901,7 +901,13 @@ export default function App() {
 
       {showHealth && <HealthModal onClose={() => setShowHealth(false)} />}
 
-      {showBroadcast && <BroadcastModal onClose={() => setShowBroadcast(false)} />}
+      {showBroadcast && (
+        <BroadcastModal
+          onClose={() => setShowBroadcast(false)}
+          attentionIds={attentionIds}
+          names={sessionTitlesRef.current}
+        />
+      )}
 
       {showPalette && (
         <CommandPalette commands={paletteCommands} onClose={() => setShowPalette(false)} />

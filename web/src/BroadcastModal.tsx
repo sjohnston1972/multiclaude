@@ -3,8 +3,9 @@ import { api, SessionInfo } from "./api";
 import { Button, Modal } from "./components";
 
 /**
- * Type one command and send it (with Enter) to every live session at once —
- * e.g. tell every Claude the same thing, or run `/clear` everywhere. Presets
+ * Type one command and send it (with Enter) to several live sessions at once —
+ * all of them, or only the ones you tick — e.g. tell every Claude the same
+ * thing, or run `/clear` everywhere. Presets
  * cover the most common Claude slash commands, shell commands, and controls.
  */
 
@@ -46,33 +47,76 @@ const CONTROL_PRESETS: Preset[] = [
   { label: "Esc", command: ESC, enter: false, title: "Send Escape to every session" },
 ];
 
-export default function BroadcastModal({ onClose }: { onClose: () => void }) {
+export default function BroadcastModal({
+  onClose,
+  attentionIds,
+  names,
+}: {
+  onClose: () => void;
+  /** Sessions currently wanting attention (green dot) — for "Waiting" quick-select. */
+  attentionIds: Set<string>;
+  /** Tab names by session id, so the list matches what you see on the tabs. */
+  names: Record<string, string>;
+}) {
   const [command, setCommand] = useState("");
   const [sent, setSent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [sessionCount, setSessionCount] = useState<number | null>(null);
+  const [sessions, setSessions] = useState<SessionInfo[] | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
     api<SessionInfo[]>("/api/sessions")
-      .then((list) => setSessionCount(list.length))
-      .catch(() => setSessionCount(null));
+      .then((list) => {
+        setSessions(list);
+        setSelected(new Set(list.map((s) => s.id))); // everything ticked by default
+      })
+      .catch(() => setSessions(null));
   }, []);
+
+  const waitingIds = (sessions ?? []).filter((s) => attentionIds.has(s.id)).map((s) => s.id);
+  const allSelected = sessions !== null && sessions.every((s) => selected.has(s.id));
+
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 
   const send = async (cmd: string, enter = true, label?: string) => {
     setError(null);
+    setSent(null);
+    if (sessions !== null && selected.size === 0) {
+      setError("Pick at least one session to send to.");
+      return;
+    }
     try {
+      // If the session list couldn't load, or everything is ticked, send to
+      // all — that also covers a session started while this window was open.
+      const ids = sessions === null || allSelected ? undefined : [...selected];
       const r = await api<{ sent: number }>("/api/broadcast", {
         method: "POST",
-        body: { command: cmd, enter },
+        body: { command: cmd, enter, ids },
       });
-      setSent(`Sent ${label ? `"${label}"` : ""} to ${r.sent} session${r.sent === 1 ? "" : "s"}.`);
+      setSent(`Sent ${label ? `"${label}" ` : ""}to ${r.sent} session${r.sent === 1 ? "" : "s"}.`);
       inputRef.current?.focus();
     } catch (e) {
       setError((e as Error).message);
     }
   };
+
+  const quick = (label: string, ids: string[], title: string) => (
+    <button
+      onClick={() => setSelected(new Set(ids))}
+      title={title}
+      className="rounded border border-neutral-700 px-2 py-0.5 text-xs text-neutral-300 hover:bg-neutral-700 hover:text-white"
+    >
+      {label}
+    </button>
+  );
 
   const presetRow = (heading: string, presets: Preset[]) => (
     <div className="mb-2">
@@ -81,7 +125,7 @@ export default function BroadcastModal({ onClose }: { onClose: () => void }) {
         {presets.map((p) => (
           <button
             key={p.label}
-            title={p.title ?? `Send "${p.command}" to every session`}
+            title={p.title ?? `Send "${p.command}" to the ticked sessions`}
             onClick={() => void send(p.command, p.enter ?? true, p.label)}
             className="rounded border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-sm text-neutral-200 hover:border-blue-600 hover:bg-neutral-700"
           >
@@ -93,11 +137,55 @@ export default function BroadcastModal({ onClose }: { onClose: () => void }) {
   );
 
   return (
-    <Modal title="Broadcast to all sessions" onClose={onClose} wide>
-      <p className="mb-3 text-neutral-400">
-        Sends to {sessionCount === null ? "all" : sessionCount} live session
-        {sessionCount === 1 ? "" : "s"} — attached tabs and background sessions alike.
-      </p>
+    <Modal title="Broadcast" onClose={onClose} wide>
+      {sessions === null ? (
+        <p className="mb-3 text-neutral-400">
+          Couldn't load the session list — this will send to every live session.
+        </p>
+      ) : (
+        <div className="mb-3">
+          <div className="mb-1.5 flex items-center gap-1.5">
+            <span className="mr-1 text-xs uppercase text-neutral-500">Send to</span>
+            {quick("All", sessions.map((s) => s.id), "Tick every session")}
+            {quick("None", [], "Untick every session")}
+            {quick(
+              `Waiting (${waitingIds.length})`,
+              waitingIds,
+              "Tick only the sessions with a green dot — the ones waiting for you"
+            )}
+            <span className="ml-auto text-xs text-neutral-400">
+              {selected.size} of {sessions.length} ticked
+            </span>
+          </div>
+          <div className="max-h-48 overflow-y-auto rounded border border-neutral-800">
+            {sessions.length === 0 && (
+              <p className="px-3 py-2 text-sm text-neutral-500">No live sessions.</p>
+            )}
+            {sessions.map((s) => (
+              <label
+                key={s.id}
+                className="flex cursor-pointer items-center gap-2 px-3 py-1 text-sm hover:bg-neutral-800"
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.has(s.id)}
+                  onChange={() => toggle(s.id)}
+                  className="accent-blue-600"
+                />
+                <span
+                  className={
+                    "inline-block h-2 w-2 shrink-0 rounded-full " +
+                    (attentionIds.has(s.id) ? "bg-emerald-400" : "bg-transparent")
+                  }
+                  title={attentionIds.has(s.id) ? "Waiting for you" : undefined}
+                />
+                <span className="shrink-0 text-neutral-100">{names[s.id] ?? s.title}</span>
+                <span className="truncate text-xs text-neutral-500">{s.cwd}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
       {error && <p className="mb-2 rounded bg-red-950 px-3 py-1.5 text-red-300">{error}</p>}
       {sent && !error && <p className="mb-2 rounded bg-green-950 px-3 py-1.5 text-green-300">{sent}</p>}
 
@@ -109,7 +197,7 @@ export default function BroadcastModal({ onClose }: { onClose: () => void }) {
           onKeyDown={(e) => {
             if (e.key === "Enter") void send(command, true, command);
           }}
-          placeholder="Custom command to run in every session…"
+          placeholder="Command to run in the ticked sessions…"
           spellCheck={false}
           className="min-w-0 flex-1 rounded border border-neutral-700 bg-neutral-800 px-3 py-1.5 text-sm text-neutral-100 outline-none focus:border-blue-600"
         />

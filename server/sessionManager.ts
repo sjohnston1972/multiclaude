@@ -339,9 +339,11 @@ export class SessionManager {
   }
 
   /** Write the same data to every live session (used by "broadcast to all"). */
-  writeAll(data: string): number {
+  /** Write to every live session, or only to those in `ids` when given. */
+  writeAll(data: string, ids?: ReadonlySet<string>): number {
     let n = 0;
     for (const s of this.sessions.values()) {
+      if (ids && !ids.has(s.id)) continue;
       if (!s.exited) {
         s.pty.write(data);
         n++;

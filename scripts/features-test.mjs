@@ -37,6 +37,13 @@ await new Promise((r) => setTimeout(r, 1500));
 const strip = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
 check("session 1 ran broadcast", strip(a1.box.out).includes("broadcast-xyz"));
 check("session 2 ran broadcast", strip(a2.box.out).includes("broadcast-xyz"));
+const targeted = await (await post("/api/broadcast", { command: "echo only-one-qrs", ids: [s2.id] })).json();
+check("targeted broadcast reports 1 sent", targeted.sent === 1, JSON.stringify(targeted));
+await new Promise((r) => setTimeout(r, 1500));
+check("targeted session ran it", strip(a2.box.out).includes("only-one-qrs"));
+check("other session did not", !strip(a1.box.out).includes("only-one-qrs"));
+check("empty target list is refused", (await post("/api/broadcast", { command: "x", ids: [] })).status === 400);
+check("malformed target list is refused", (await post("/api/broadcast", { command: "x", ids: "abc" })).status === 400);
 const bellAt = async () => {
   const sessions = await (await fetch(BASE + "/api/sessions")).json();
   return sessions.find((s) => s.id === s1.id).lastBellAt;

@@ -242,13 +242,26 @@ app.post("/api/sessions/:id/ensure", async (req, reply) => {
   }
 });
 
-// Broadcast a command to every live session. Presses Enter after it unless
-// enter:false (used for control sequences like Ctrl-C).
-app.post("/api/broadcast", async (req) => {
-  const body = (req.body ?? {}) as { command?: string; enter?: boolean };
+// Broadcast a command to every live session, or only to the sessions listed
+// in `ids`. Presses Enter after it unless enter:false (used for control
+// sequences like Ctrl-C).
+app.post("/api/broadcast", async (req, reply) => {
+  const body = (req.body ?? {}) as { command?: string; enter?: boolean; ids?: unknown };
   const command = typeof body.command === "string" ? body.command : "";
   const enter = body.enter !== false;
-  const count = sessions.writeAll(`${command}${enter ? "\r" : ""}`);
+  let ids: Set<string> | undefined;
+  if (body.ids !== undefined) {
+    if (!Array.isArray(body.ids) || !body.ids.every((x) => typeof x === "string")) {
+      reply.code(400);
+      return { error: "The list of sessions to send to wasn't understood." };
+    }
+    if (body.ids.length === 0) {
+      reply.code(400);
+      return { error: "Pick at least one session to send to." };
+    }
+    ids = new Set(body.ids as string[]);
+  }
+  const count = sessions.writeAll(`${command}${enter ? "\r" : ""}`, ids);
   return { ok: true, sent: count };
 });
 
